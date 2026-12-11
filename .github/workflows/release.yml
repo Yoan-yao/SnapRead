@@ -1,0 +1,67 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt pyinstaller
+
+      - name: Build portable SnapRead.exe
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name SnapRead `
+            --collect-all rapidocr_onnxruntime `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.QtPdf `
+            --exclude-module PySide6.QtPdfWidgets `
+            --exclude-module PySide6.Qt3DCore `
+            --exclude-module PySide6.Qt3DRender `
+            --exclude-module PySide6.QtCharts `
+            --exclude-module PySide6.QtQuick3D `
+            --exclude-module PySide6.QtBluetooth `
+            --exclude-module PySide6.QtSensors `
+            --exclude-module PySide6.QtSql `
+            --exclude-module PySide6.QtTest `
+            main.py
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Copy-Item README.md dist\SnapRead\README.md
+          Copy-Item LICENSE dist\SnapRead\LICENSE
+          Compress-Archive -Path dist\SnapRead\* -DestinationPath SnapRead-win-x64.zip -Force
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapRead-win-x64
+          path: SnapRead-win-x64.zip
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SnapRead-win-x64.zip
+          generate_release_notes: true
