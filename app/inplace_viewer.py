@@ -15,10 +15,12 @@ from PySide6.QtGui import (
     QFontMetrics,
     QGuiApplication,
     QImage,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
     QTextOption,
 )
 from datetime import datetime
@@ -41,6 +43,7 @@ from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
 logger = logging.getLogger(__name__)
+_DETACHED_WORKERS: set[QThread] = set()
 
 
 def pil_to_qpixmap(img: Image.Image, dpr: float = 1.0) -> QPixmap:
@@ -241,7 +244,7 @@ class _InPlaceWorker(QThread):
 
 class _ImageCanvas(QWidget):
     block_clicked = Signal(int)
-    block_right_clicked = Signal(int)
+    right_clicked = Signal()
 
     def __init__(self, orig_pm: QPixmap, dpr: float, parent=None) -> None:
         super().__init__(parent)
@@ -255,8 +258,8 @@ class _ImageCanvas(QWidget):
         self._status_text = "正在离线识字并翻译..."
         self._toast_text = ""
 
-        logical_w = max(120, int(round(orig_pm.width() / dpr)))
-        logical_h = max(48, int(round(orig_pm.height() / dpr)))
+        logical_w = max(16, int(round(orig_pm.width() / dpr)))
+        logical_h = max(16, int(round(orig_pm.height() / dpr)))
         self.setFixedSize(logical_w, logical_h)
         self.setMouseTracking(True)
 
@@ -298,10 +301,10 @@ class _ImageCanvas(QWidget):
             self._hover_idx = idx
             if idx >= 0:
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
-                self.setToolTip("左键：朗读该段  |  右键：复制该段")
+                self.setToolTip("左键：朗读该段  |  右键或 Esc：关闭")
             else:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
-                self.setToolTip("")
+                self.setToolTip("右键或 Esc：关闭")
             self.update()
 
     def leaveEvent(self, event) -> None:
@@ -310,14 +313,13 @@ class _ImageCanvas(QWidget):
             self.update()
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self.right_clicked.emit()
+            return
         idx = self._hit_test(event.position().toPoint())
-        if idx >= 0:
-            if event.button() == Qt.MouseButton.LeftButton:
-                self.block_clicked.emit(idx)
-                return
-            if event.button() == Qt.MouseButton.RightButton:
-                self.block_right_clicked.emit(idx)
-                return
+        if idx >= 0 and event.button() == Qt.MouseButton.LeftButton:
+            self.block_clicked.emit(idx)
+            return
         super().mousePressEvent(event)
 
     def paintEvent(self, event) -> None:
@@ -376,8 +378,83 @@ class _ImageCanvas(QWidget):
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._toast_text)
 
 
+class _InPlaceToolbar(QWidget):
+    """独立悬浮控制条：贴在原位译图下方/上方并自动防超屏，绝不拽偏译图位置。"""
+
+    drag_delta = Signal(QPoint)
+    close_requested = Signal()
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._drag_last: QPoint | None = None
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        self.bar = QFrame(self)
+        self.bar.setStyleSheet(
+            """
+            QFrame {
+                background-color: #1F2937;
+                border: 1px solid #374151;
+                border-radius: 8px;
+            }
+            QPushButton {
+                background-color: transparent;
+                color: #F3F4F6;
+                border: none;
+                border-radius: 5px;
+                padding: 4px 8px;
+                font-family: "Microsoft YaHei UI";
+                font-size: 12px;
+            }
+            QPushButton:hover { background-color: #374151; }
+            QPushButton:checked { background-color: #2563EB; color: #FFFFFF; }
+            """
+        )
+        self.bar_lay = QHBoxLayout(self.bar)
+        self.bar_lay.setContentsMargins(6, 4, 6, 4)
+        self.bar_lay.setSpacing(3)
+        root.addWidget(self.bar)
+
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.close_requested.emit)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.close_requested.emit()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self.close_requested.emit()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_last = event.globalPosition().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_last is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            cur = event.globalPosition().toPoint()
+            delta = cur - self._drag_last
+            self._drag_last = cur
+            self.drag_delta.emit(delta)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_last = None
+        super().mouseReleaseEvent(event)
+
+
 class InPlaceViewer(QWidget):
-    """原位贴图翻译浮窗，精准对齐截屏区域，支持拖动、切换原图、点段/全文朗读。"""
+    """原位贴图翻译浮窗，1:1 钉死在原始截屏位置，配套独立防超屏工具条。"""
 
     closed_signal = Signal(object)
 
@@ -407,15 +484,15 @@ class InPlaceViewer(QWidget):
         self._blocks: list[OcrBlock] = []
         self._trans_pm: QPixmap | None = None
         self._show_original = False
-        self._drag_offset: QPoint | None = None
+        self._drag_last: QPoint | None = None
 
         orig_pm = pil_to_qpixmap(image, dpr=dpr)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(4)
+        root.setSpacing(0)
 
-        # 图片容器（带蓝色细边框表示原位贴图）
+        # 图片容器（带蓝色细边框表示原位贴图，严格贴合原始截图位置）
         img_frame = QFrame(self)
         img_frame.setStyleSheet(
             "QFrame { background: transparent; border: 2px solid #3B82F6; border-radius: 3px; }"
@@ -425,66 +502,48 @@ class InPlaceViewer(QWidget):
 
         self._canvas = _ImageCanvas(orig_pm, dpr=dpr, parent=img_frame)
         self._canvas.block_clicked.connect(self._on_block_clicked)
-        self._canvas.block_right_clicked.connect(self._on_block_right_clicked)
+        self._canvas.right_clicked.connect(self.close)
         img_lay.addWidget(self._canvas)
-        root.addWidget(img_frame, 0, Qt.AlignmentFlag.AlignLeft)
+        root.addWidget(img_frame)
 
-        # 底部精简控制条（可拖动窗口）
-        self._bar = QFrame(self)
-        self._bar.setStyleSheet(
-            """
-            QFrame {
-                background-color: #1F2937;
-                border: 1px solid #374151;
-                border-radius: 8px;
-            }
-            QPushButton {
-                background-color: transparent;
-                color: #F3F4F6;
-                border: none;
-                border-radius: 5px;
-                padding: 4px 8px;
-                font-family: "Microsoft YaHei UI";
-                font-size: 12px;
-            }
-            QPushButton:hover { background-color: #374151; }
-            QPushButton:checked { background-color: #2563EB; color: #FFFFFF; }
-            QLabel {
-                color: #9CA3AF;
-                font-family: "Microsoft YaHei UI";
-                font-size: 11px;
-                padding: 0 4px;
-            }
-            """
-        )
-        bar_lay = QHBoxLayout(self._bar)
-        bar_lay.setContentsMargins(6, 4, 6, 4)
-        bar_lay.setSpacing(3)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.close)
+        self.adjustSize()
 
-        self._btn_toggle = QPushButton("看原图", self._bar)
+        # 图片窗口严格 1:1 钉在原截图坐标上（减去 2px 边框宽度）
+        self.move(screen_rect.x() - 2, screen_rect.y() - 2)
+
+        # 独立悬浮控制条（仅工具条自身做边界防超屏，绝不拖拽图片位置）
+        self._toolbar = _InPlaceToolbar()
+        self._toolbar.drag_delta.connect(self._move_both_by)
+        self._toolbar.close_requested.connect(self.close)
+
+        bar = self._toolbar.bar
+        bar_lay = self._toolbar.bar_lay
+
+        self._btn_toggle = QPushButton("看原图", bar)
         self._btn_toggle.setCheckable(True)
         self._btn_toggle.clicked.connect(self._toggle_view)
 
-        self._btn_speak_trans = QPushButton("🔊 读译文", self._bar)
+        self._btn_speak_trans = QPushButton("🔊 读译文", bar)
         self._btn_speak_trans.clicked.connect(self._speak_all_translated)
 
-        self._btn_speak_orig = QPushButton("读原文", self._bar)
+        self._btn_speak_orig = QPushButton("读原文", bar)
         self._btn_speak_orig.clicked.connect(self._speak_all_original)
 
-        self._btn_copy_text = QPushButton("复制字", self._bar)
+        self._btn_copy_text = QPushButton("复制字", bar)
         self._btn_copy_text.clicked.connect(self._copy_all_text)
 
-        self._btn_copy_img = QPushButton("复制图", self._bar)
+        self._btn_copy_img = QPushButton("复制图", bar)
         self._btn_copy_img.clicked.connect(self._copy_translated_image)
 
-        self._btn_save_img = QPushButton("💾 存图", self._bar)
+        self._btn_save_img = QPushButton("💾 存图", bar)
         self._btn_save_img.setToolTip("将当前显示的原位译图保存为 PNG / JPG 文件")
         self._btn_save_img.clicked.connect(self._save_translated_image)
 
-        self._lbl_engine = QLabel("", self._bar)
-
-        self._btn_close = QPushButton("✕", self._bar)
+        self._btn_close = QPushButton("✕", bar)
         self._btn_close.setFixedWidth(26)
+        self._btn_close.setToolTip("关闭（也可右键或按 Esc）")
         self._btn_close.clicked.connect(self.close)
 
         for w in (
@@ -494,16 +553,12 @@ class InPlaceViewer(QWidget):
             self._btn_copy_text,
             self._btn_copy_img,
             self._btn_save_img,
-            self._lbl_engine,
             self._btn_close,
         ):
             bar_lay.addWidget(w)
 
-        root.addWidget(self._bar, 0, Qt.AlignmentFlag.AlignLeft)
-        self.adjustSize()
-
-        # 尽量精准对齐到原始截图框坐标
-        self._place_near_rect(screen_rect)
+        self._toolbar.adjustSize()
+        self._position_toolbar()
 
         self._tts.state_changed.connect(self._on_tts_state)
 
@@ -512,28 +567,48 @@ class InPlaceViewer(QWidget):
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
 
-    def _place_near_rect(self, screen_rect: QRect) -> None:
-        # 边框占用 2px，微调对齐
-        x = screen_rect.x() - 2
-        y = screen_rect.y() - 2
-        screen = QGuiApplication.screenAt(screen_rect.center()) or QGuiApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            if x + self.width() > avail.right():
-                x = max(avail.left(), avail.right() - self.width())
-            if y + self.height() > avail.bottom():
-                y = max(avail.top(), avail.bottom() - self.height())
-            x = max(avail.left(), x)
-            y = max(avail.top(), y)
-        self.move(x, y)
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._toolbar is not None:
+            self._position_toolbar()
+            self._toolbar.show()
+            self._toolbar.raise_()
+
+    def _position_toolbar(self) -> None:
+        if self._toolbar is None:
+            return
+        self._toolbar.adjustSize()
+        bw = self._toolbar.width()
+        bh = self._toolbar.height()
+        gap = 6
+        margin = 6
+
+        img_rect = self.frameGeometry()
+        screen = QGuiApplication.screenAt(img_rect.center()) or QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+
+        # 水平方向优先与图片左对齐，超右边界时向左回退（仅移动工具条，不动图片）
+        tx = max(avail.left() + margin, min(img_rect.left(), avail.right() - bw - margin))
+
+        # 垂直方向优先放在图片下方，放不下则翻到图片上方
+        ty = img_rect.bottom() + 1 + gap
+        if ty + bh + margin > avail.bottom():
+            ty = img_rect.top() - bh - gap
+        ty = max(avail.top() + margin, min(ty, avail.bottom() - bh - margin))
+
+        self._toolbar.move(tx, ty)
+
+    def _move_both_by(self, delta: QPoint) -> None:
+        self.move(self.pos() + delta)
+        if self._toolbar is not None:
+            self._toolbar.move(self._toolbar.pos() + delta)
 
     def _on_worker_done(self, blocks: list[OcrBlock], provider_name: str) -> None:
         self._blocks = blocks
         trans_pm, rects_px = render_inplace_pixmap(self._image, blocks, dpr=self._dpr)
         self._trans_pm = trans_pm
         self._canvas.set_result(trans_pm, blocks, rects_px)
-        self._lbl_engine.setText(provider_name)
-        self.adjustSize()
+        self._btn_toggle.setToolTip(f"切换原图/译文（当前翻译源：{provider_name}）")
 
     def _on_worker_failed(self, err: str) -> None:
         self._canvas.set_error(err[:80])
@@ -624,26 +699,45 @@ class InPlaceViewer(QWidget):
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self.close()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_last = event.globalPosition().toPoint()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
-        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        if self._drag_last is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            cur = event.globalPosition().toPoint()
+            delta = cur - self._drag_last
+            self._drag_last = cur
+            self._move_both_by(delta)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        self._drag_offset = None
+        self._drag_last = None
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event) -> None:
+        if self._toolbar is not None:
+            tb = self._toolbar
+            self._toolbar = None
+            try:
+                tb.close()
+            except Exception:
+                pass
         try:
             self._tts.state_changed.disconnect(self._on_tts_state)
         except Exception:
             pass
         if self._worker.isRunning():
-            self._worker.quit()
-            self._worker.wait(500)
+            try:
+                self._worker.finished_ok.disconnect()
+                self._worker.failed.disconnect()
+            except Exception:
+                pass
+            _DETACHED_WORKERS.add(self._worker)
+            w = self._worker
+            w.finished.connect(lambda: _DETACHED_WORKERS.discard(w))
         self.closed_signal.emit(self)
         super().closeEvent(event)

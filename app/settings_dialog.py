@@ -441,6 +441,7 @@ class SettingsDialog(QDialog):
             self._tts_engine_combo.addItem(label, val)
             if val == cur_e:
                 self._tts_engine_combo.setCurrentIndex(idx)
+        self._tts_engine_combo.currentIndexChanged.connect(self._toggle_tts_voice_fields)
         form.addRow("朗读引擎：", self._tts_engine_combo)
 
         self._voice_zh = QComboBox(page)
@@ -472,6 +473,10 @@ class SettingsDialog(QDialog):
                 self._rate_combo.setCurrentIndex(idx)
         form.addRow("朗读语速：", self._rate_combo)
 
+        self._tts_voice_tip = QLabel("", page)
+        self._tts_voice_tip.setStyleSheet("color: #64748B; font-size: 11px;")
+        form.addRow("", self._tts_voice_tip)
+
         lay.addLayout(form)
 
         row = QHBoxLayout()
@@ -486,6 +491,7 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
 
         lay.addStretch(1)
+        self._toggle_tts_voice_fields()
         return page
 
     def _build_record_general_tab(self) -> QWidget:
@@ -635,6 +641,15 @@ class SettingsDialog(QDialog):
     def _toggle_openai_fields(self) -> None:
         is_oa = self._provider_combo.currentData() == "openai"
         self._openai_frame.setVisible(is_oa)
+
+    def _toggle_tts_voice_fields(self) -> None:
+        is_edge = self._tts_engine_combo.currentData() == "edge"
+        for combo in (self._voice_zh, self._voice_en, self._voice_ja):
+            combo.setEnabled(is_edge)
+        if is_edge:
+            self._tts_voice_tip.setText("Edge TTS 已开启按句分段边播边下与本地缓存，重复朗读秒播。")
+        else:
+            self._tts_voice_tip.setText("Windows 本地语音使用系统内置发音人，上方三个 Edge 音色选项不生效（语速仍有效）。")
 
     def _apply_llm_preset(self) -> None:
         data = self._preset_combo.currentData()

@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 
 
 def _create_tray_icon() -> QIcon:
+    for cand in (APP_ROOT / "assets" / "icon.ico", APP_ROOT / "_internal" / "assets" / "icon.ico"):
+        if cand.exists():
+            icon = QIcon(str(cand))
+            if not icon.isNull():
+                return icon
+
     pm = QPixmap(64, 64)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
@@ -98,7 +104,9 @@ class SnapReadApp(QObject):
         self._main_win.open_settings_requested.connect(self.open_settings)
         self._main_win.start_screenshot_requested.connect(self.start_screenshot)
 
-        self._tray = QSystemTrayIcon(_create_tray_icon(), self)
+        app_icon = _create_tray_icon()
+        self._app.setWindowIcon(app_icon)
+        self._tray = QSystemTrayIcon(app_icon, self)
         self._tray.setToolTip("SnapRead - 截图 · 原位翻译 · 朗读")
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.messageClicked.connect(self._on_tray_message_clicked)
