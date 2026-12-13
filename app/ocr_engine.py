@@ -69,11 +69,53 @@ def _join_texts(a: str, b: str) -> str:
     return f"{a} {b}"
 
 
-def _merge_same_line(blocks: list[OcrBlock]) -> list[OcrBlock]:
+def _sample_box_bg(arr_rgb: np.ndarray | None, blk: OcrBlock) -> tuple[float, float, float] | None:
+    """采样单个 OCR 框外围一圈的背景中位色，用于防止把不同底色按钮合并。"""
+    if arr_rgb is None:
+        return None
+    img_h, img_w = arr_rgb.shape[:2]
+    pad = 3
+    x1 = max(0, blk.x - pad)
+    y1 = max(0, blk.y - pad)
+    x2 = min(img_w, blk.x2 + pad)
+    y2 = min(img_h, blk.y2 + pad)
+    samples: list[np.ndarray] = []
+    if y1 < blk.y:
+        samples.append(arr_rgb[y1 : blk.y, x1:x2].reshape(-1, 3))
+    if blk.y2 < y2:
+        samples.append(arr_rgb[blk.y2 : y2, x1:x2].reshape(-1, 3))
+    if x1 < blk.x:
+        samples.append(arr_rgb[y1:y2, x1 : blk.x].reshape(-1, 3))
+    if blk.x2 < x2:
+        samples.append(arr_rgb[y1:y2, blk.x2 : x2].reshape(-1, 3))
+    if not samples:
+        return None
+    pts = np.concatenate(samples, axis=0)
+    if len(pts) == 0:
+        return None
+    med = np.median(pts, axis=0)
+    return float(med[0]), float(med[1]), float(med[2])
+
+
+def _bg_similar(
+    c1: tuple[float, float, float] | None,
+    c2: tuple[float, float, float] | None,
+    threshold: float = 35.0,
+) -> bool:
+    if c1 is None or c2 is None:
+        return True
+    return (abs(c1[0] - c2[0]) + abs(c1[1] - c2[1]) + abs(c1[2] - c2[2])) / 3.0 <= threshold
+
+
+def _merge_same_line(
+    blocks: list[OcrBlock],
+    arr_rgb: np.ndarray | None = None,
+) -> list[OcrBlock]:
     if len(blocks) <= 1:
         return blocks
 
     sorted_blocks = sorted(blocks, key=lambda b: (b.y, b.x))
+    bgs = [_sample_box_bg(arr_rgb, b) for b in sorted_blocks]
     used = [False] * len(sorted_blocks)
     merged: list[OcrBlock] = []
 
@@ -82,6 +124,7 @@ def _merge_same_line(blocks: list[OcrBlock]) -> list[OcrBlock]:
             continue
         used[i] = True
         group = [base]
+        base_bg = bgs[i]
 
         changed = True
         while changed:
@@ -101,9 +144,12 @@ def _merge_same_line(blocks: list[OcrBlock]) -> list[OcrBlock]:
                     continue
                 if not (0.55 <= cand.h / max(1, g_h) <= 1.85):
                     continue
-                # 水平距离足够近才合并到同一行（防止把两列文字拼在一起）
+                # 底色明显不同（如白色 Cancel 按钮与绿色 Commit 按钮）绝不合并
+                if not _bg_similar(base_bg, bgs[j]):
+                    continue
+                # 水平距离足够近才合并到同一行（防止把相邻按钮/两列文字拼在一起）
                 h_gap = max(cand.x - g_x2, g_x1 - cand.x2)
-                if h_gap <= max(g_h, cand.h) * 1.4:
+                if h_gap <= max(g_h, cand.h) * 0.95:
                     used[j] = True
                     group.append(cand)
                     changed = True
@@ -149,20 +195,26 @@ def _is_standalone_list_item(text: str) -> bool:
     return False
 
 
-def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
+def merge_paragraphs(
+    blocks: list[OcrBlock],
+    arr_rgb: np.ndarray | None = None,
+) -> list[OcrBlock]:
     """先合并同行碎片，再按行距与左对齐/重叠关系合并自然段，提升翻译连贯性。"""
     if len(blocks) <= 1:
         return blocks
 
-    lines = _merge_same_line(blocks)
+    lines = _merge_same_line(blocks, arr_rgb=arr_rgb)
     lines.sort(key=lambda b: (b.y, b.x))
 
     paragraphs: list[OcrBlock] = []
+    para_bgs: list[tuple[float, float, float] | None] = []
     for line in lines:
         attached = False
         line_is_label = _is_standalone_list_item(line.text)
+        line_bg = _sample_box_bg(arr_rgb, line)
 
-        for para in reversed(paragraphs):
+        for idx in range(len(paragraphs) - 1, -1, -1):
+            para = paragraphs[idx]
             last_box = para.line_boxes[-1]
             last_x, last_y, last_w, last_h = last_box
             last_y2 = last_y + last_h
@@ -175,6 +227,9 @@ def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
                 continue
             # 字号接近
             if not (0.68 <= line.h / max(1, last_h) <= 1.48):
+                continue
+            # 底色不同不跨行合并
+            if not _bg_similar(para_bgs[idx], line_bg):
                 continue
 
             # 水平重叠或左对齐检查（避免多栏/左右按钮误合）
@@ -198,6 +253,9 @@ def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
                 and not para.text.rstrip().endswith((",", "，", "、", "-", "—"))
             ):
                 continue
+            # 自然段折行时上一行通常已撑满行宽，若上一行明显短于下一行（如两个单选框选项），说明上一行已独立结束
+            if last_w < line.w * 0.78 and not para.text.rstrip().endswith((",", "，", "、", "-", "—")):
+                continue
 
             para.text = _join_texts(para.text, line.text)
             para.line_boxes.extend(line.line_boxes)
@@ -215,6 +273,7 @@ def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
 
         if not attached:
             paragraphs.append(line)
+            para_bgs.append(line_bg)
 
     paragraphs.sort(key=lambda b: (b.y, b.x))
     return paragraphs
@@ -297,7 +356,7 @@ class OcrEngine:
             )
 
         if merge and len(blocks) > 1:
-            blocks = merge_paragraphs(blocks)
+            blocks = merge_paragraphs(blocks, arr_rgb=arr)
         else:
             blocks.sort(key=lambda b: (b.y, b.x))
         return blocks
