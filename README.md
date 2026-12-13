@@ -66,16 +66,16 @@
 ### 方式一：直接下载绿色免安装版（推荐，无需装 Python）
 1. 前往本仓库右侧的 **Releases** 页面，下载最新版的 `SnapRead-win-x64.zip`；
 2. 解压到任意目录（建议纯英文路径，如 `D:\Tools\SnapRead`）；
-3. 双击 `SnapRead.exe` 即可静默启动到右下角系统托盘。
+3. 双击 `SnapRead.exe` 即可启动到右下角系统托盘。
 
 > 首次启动时，程序会自动在同目录下创建 `config.json`、`screenshots/`、`recordings/`、`cache/`、`logs/`，无需手动配置任何文件。
 
-### 方式二：从源码运行（适合开发者或自行二次修改）
+### 方式二：从源码运行（适合开发者）
 需要 **Windows 10/11** 与 **Python 3.10–3.12**：
 
 1. 下载或克隆本仓库到本地；
 2. 双击 **`setup_env.bat`**（自动在当前文件夹内创建独立 `.venv` 并安装依赖，不污染全局 Python）；
-3. 双击 **`start.bat`** 静默启动到系统托盘（如需看运行日志可双击 **`start_console.bat`**）。
+3. 双击 **`start.bat`** 启动到系统托盘（如需看运行日志可双击 **`start_console.bat`**）。
 
 ---
 
@@ -105,4 +105,4 @@
 
 ## 开源协议
 
-本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源发布。你可以自由使用、学习、修改与分享；如果你基于本项目修改并二次分发，请同样遵守 GPL-3.0 协议保持开源。
+本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源发布。
