@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, QPoint, QRect, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon
 
+from .autostart import sync_autostart_command_if_enabled
 from .config import AppConfig, HOTKEY_LABELS
 from .hotkeys import HotkeyManager
 from .inplace_viewer import InPlaceViewer
@@ -79,7 +80,7 @@ class _OcrSpeakWorker(QThread):
 class SnapReadApp(QObject):
     """应用总控。"""
 
-    def __init__(self, qt_app: QApplication) -> None:
+    def __init__(self, qt_app: QApplication, show_main_window: bool = True) -> None:
         super().__init__()
         self._app = qt_app
         self._app.setQuitOnLastWindowClosed(False)
@@ -118,6 +119,11 @@ class SnapReadApp(QObject):
 
         self._apply_hotkeys_and_refresh_menu(notify_conflicts=True)
         self._tray.show()
+        sync_autostart_command_if_enabled()
+        if show_main_window:
+            self.toggle_main_window()
+        # 启动 1.2 秒后在后台预热离线 OCR 模型，避免首次截图冷启动卡顿
+        QTimer.singleShot(1200, self._ocr.prewarm)
 
     def _notify(self, title: str, msg: str, open_settings: bool = False) -> None:
         self._pending_open_settings_on_click = open_settings
@@ -440,6 +446,7 @@ class SnapReadApp(QObject):
                 pass
             self._recorder = None
         self._hotkeys.cleanup()
+        self._translator.close()
         self._tts.cleanup()
         self._tray.hide()
         self._app.quit()

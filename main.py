@@ -58,7 +58,8 @@ def main() -> int:
         )
         return 0
 
-    controller = SnapReadApp(app)
+    silent_start = any(arg.lower() in ("--autostart", "--silent") for arg in sys.argv[1:])
+    controller = SnapReadApp(app, show_main_window=not silent_start)
     app.aboutToQuit.connect(controller.quit_app)
     return app.exec()
 

@@ -1,14 +1,21 @@
-"""多源翻译引擎：Bing/Google 免费免 Key 直连 + OpenAI 兼容大模型 API。"""
+"""多源翻译引擎：Bing/Google 免费免 Key 直连 + OpenAI 兼容大模型 API（支持连接池、流式输出、分块流式原位翻译与本地缓存）。"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
-from typing import Any
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Callable
 
 import httpx
+
+from .paths import CACHE_DIR, ensure_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +32,10 @@ GOOGLE_LANG_MAP = {
     "ja": "ja",
     "ko": "ko",
 }
+
+_BATCH_LINE_RE = re.compile(
+    r"^\s*(?:\[)?(\d+)(?:\])?\s*(?:\|\|\||\|\|)\s*(.+?)\s*$"
+)
 
 
 def detect_primary_lang(text: str) -> str:
@@ -62,8 +73,169 @@ def resolve_target_lang(text: str, configured_target: str) -> str:
     return "zh-Hans"
 
 
+class _ThinkTagFilter:
+    """流式过滤 <think>...</think> 思考过程，支持跨分片标签边界。"""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            if self._in_think:
+                end_idx = self._buf.find("</think>")
+                if end_idx != -1:
+                    self._buf = self._buf[end_idx + len("</think>") :]
+                    self._in_think = False
+                else:
+                    # 保留尾部可能的不完整 </think>
+                    if len(self._buf) > 10:
+                        self._buf = self._buf[-10:]
+                    break
+            else:
+                start_idx = self._buf.find("<think>")
+                if start_idx != -1:
+                    if start_idx > 0:
+                        out.append(self._buf[:start_idx])
+                    self._buf = self._buf[start_idx + len("<think>") :]
+                    self._in_think = True
+                else:
+                    # 如果末尾可能是 "<think>" 的前缀，先留住最多 6 个字符
+                    keep = 0
+                    for k in range(min(6, len(self._buf)), 0, -1):
+                        if "<think>".startswith(self._buf[-k:]):
+                            keep = k
+                            break
+                    if keep:
+                        if len(self._buf) > keep:
+                            out.append(self._buf[:-keep])
+                        self._buf = self._buf[-keep:]
+                    else:
+                        out.append(self._buf)
+                        self._buf = ""
+                    break
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buf = ""
+            return ""
+        rest = self._buf
+        self._buf = ""
+        return rest
+
+
+class _TranslationCache:
+    """线程安全的本地 LRU 翻译缓存（内存 + JSON 轻量持久化）。"""
+
+    def __init__(self, path: Path, max_entries: int = 1500) -> None:
+        self._path = path
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._data: OrderedDict[str, str] = OrderedDict()
+        self._dirty = 0
+        self._last_save = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if not self._path.exists():
+                return
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, str) and v.strip():
+                        self._data[k] = v
+                while len(self._data) > self._max_entries:
+                    self._data.popitem(last=False)
+        except Exception as exc:
+            logger.debug("加载本地翻译缓存失败（将忽略）: %s", exc)
+
+    def _save_locked(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (self._dirty < 1 or (now - self._last_save) < 2.0):
+            return
+        try:
+            ensure_dirs()
+            tmp = self._path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(self._data, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(self._path)
+            self._dirty = 0
+            self._last_save = now
+        except Exception as exc:
+            logger.debug("保存本地翻译缓存失败: %s", exc)
+
+    def get(self, key: str) -> str | None:
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(self, key: str, value: str) -> None:
+        clean = (value or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            self._data[key] = clean
+            self._data.move_to_end(key)
+            while len(self._data) > self._max_entries:
+                self._data.popitem(last=False)
+            self._dirty += 1
+            self._save_locked(force=False)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._dirty > 0:
+                self._save_locked(force=True)
+
+
 class TranslatorEngine:
-    """支持批量与单条翻译，默认使用微软 Edge 免鉴权直连翻译，失败自动降级到 Google。"""
+    """支持流式输出、分块流式原位翻译、连接池复用与本地缓存的多源翻译引擎。"""
+
+    def __init__(self) -> None:
+        self._http = httpx.Client(
+            timeout=httpx.Timeout(40.0, connect=10.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+        self._cache = _TranslationCache(CACHE_DIR / "translations.json")
+
+    def close(self) -> None:
+        self._cache.flush()
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _make_cache_key(
+        text: str,
+        target: str,
+        cfg: dict[str, Any],
+        inplace: bool,
+    ) -> str:
+        provider = (cfg.get("provider") or "auto").lower()
+        if provider == "openai":
+            base_url = (cfg.get("openai_base_url") or "https://open.bigmodel.cn/api/paas/v4").strip().rstrip("/")
+            model = (cfg.get("openai_model") or "glm-4.7-flash").strip()
+            explain = bool(cfg.get("explain_terms", True))
+        else:
+            base_url = ""
+            model = ""
+            explain = False
+        raw = json.dumps(
+            [provider, base_url, model, target, explain, bool(inplace), text.strip()],
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def _translate_bing_batch(self, texts: list[str], target: str) -> list[str]:
         results: list[str] = []
@@ -75,32 +247,30 @@ class TranslatorEngine:
                 "Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0"
             ),
         }
-        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-            chunk_size = 25
-            for i in range(0, len(texts), chunk_size):
-                chunk = texts[i : i + chunk_size]
-                resp = client.post(
-                    "https://edge.microsoft.com/translate/translatetext",
-                    params={
-                        "from": "",
-                        "to": target,
-                        "isEnterpriseClient": "false",
-                    },
-                    headers=headers,
-                    json=chunk,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                for item in data:
-                    trans_list = item.get("translations") or []
-                    results.append(trans_list[0].get("text", "") if trans_list else "")
+        chunk_size = 25
+        for i in range(0, len(texts), chunk_size):
+            chunk = texts[i : i + chunk_size]
+            resp = self._http.post(
+                "https://edge.microsoft.com/translate/translatetext",
+                params={
+                    "from": "",
+                    "to": target,
+                    "isEnterpriseClient": "false",
+                },
+                headers=headers,
+                json=chunk,
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            for item in data:
+                trans_list = item.get("translations") or []
+                results.append(trans_list[0].get("text", "") if trans_list else "")
         return results
 
-    def _translate_google_single(
-        self, client: httpx.Client, text: str, target: str
-    ) -> str:
+    def _translate_google_single(self, text: str, target: str) -> str:
         tl = GOOGLE_LANG_MAP.get(target, target)
-        resp = client.get(
+        resp = self._http.get(
             "https://translate.googleapis.com/translate_a/single",
             params={
                 "client": "gtx",
@@ -110,6 +280,7 @@ class TranslatorEngine:
                 "q": text,
             },
             headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15.0,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -119,12 +290,11 @@ class TranslatorEngine:
 
     def _translate_google_batch(self, texts: list[str], target: str) -> list[str]:
         results: list[str] = []
-        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-            for t in texts:
-                if not t.strip():
-                    results.append("")
-                else:
-                    results.append(self._translate_google_single(client, t, target))
+        for t in texts:
+            if not t.strip():
+                results.append("")
+            else:
+                results.append(self._translate_google_single(t, target))
         return results
 
     def _build_openai_system_prompt(
@@ -134,10 +304,11 @@ class TranslatorEngine:
         if target == "zh-Hans" and explain_terms:
             if batch:
                 return (
-                    "你是精准的屏幕界面与图文翻译助手。请将输入 JSON 数组中的每一项翻译为自然、精炼的简体中文，用于直接原位覆盖回原截图。\n"
-                    "要求：\n"
-                    "1. 严格返回一个与输入数组长度和顺序完全一致的合法 JSON 字符串数组，不要输出代码块标记或任何多余说明。\n"
-                    "2. 结合数组中全部文字的上下文统一译法；对常见公司名、人名、界面词和专业词尽量译为自然中文，避免直接照抄英文。\n"
+                    "你是精准的屏幕界面与图文翻译助手。输入是多行带编号文本，每行格式为「编号|||原文」。\n"
+                    "请将每一行翻译为自然、精炼的简体中文，用于直接原位覆盖回原截图。\n"
+                    "严格要求：\n"
+                    "1. 按输入顺序逐行输出，每行必须严格使用「编号|||译文」格式（例如：0|||设置），不要输出代码块、空行或任何多余说明。\n"
+                    "2. 译文内部不要换行；结合全部行的上下文统一译法，常见公司名、人名、界面词尽量译为自然中文。\n"
                     "3. 若某项是孤立的晦涩缩写或文件格式（如 ONNX、WHL、DLL），可附带 8 字以内的简短括号注释；保持整体简短，避免撑破原图排版。"
                 )
             return (
@@ -151,8 +322,10 @@ class TranslatorEngine:
 
         if batch:
             return (
-                f"You are a concise, accurate translator. Translate each string in the given JSON array into {lang_name}. "
-                "Return ONLY a valid JSON array of strings of the exact same length and order. No extra text or markdown."
+                f"You are a concise, accurate translator. The input consists of numbered lines in the format `index|||text`. "
+                f"Translate each line into {lang_name}. "
+                "Output ONLY one line per item in the exact format `index|||translation` in the same order. "
+                "Do not add markdown fences, blank lines, or explanations, and do not put newlines inside a translation."
             )
         return (
             f"You are a concise, accurate translator. Translate the user text into {lang_name}. "
@@ -181,12 +354,12 @@ class TranslatorEngine:
         return []
 
     @staticmethod
-    def _extract_api_error(resp: httpx.Response) -> tuple[str, str]:
-        """从非 2xx 响应体中提取真实业务错误码与可读错误信息。"""
+    def _extract_api_error_from_bytes(status_code: int, reason: str, body: bytes) -> tuple[str, str]:
         code = ""
         msg = ""
         try:
-            data = resp.json()
+            text = body.decode("utf-8", errors="replace")
+            data = json.loads(text)
             if isinstance(data, dict):
                 err = data.get("error")
                 if isinstance(err, dict):
@@ -199,129 +372,270 @@ class TranslatorEngine:
                 if not code and data.get("code") is not None:
                     code = str(data.get("code"))
         except Exception:
-            msg = (resp.text or "").strip()[:200]
-        return code, msg
+            msg = body.decode("utf-8", errors="replace").strip()[:200]
+        return code, msg or reason or "请求失败"
 
-    def _post_chat_completions(
+    def _stream_chat_completions(
         self,
-        client: httpx.Client,
         endpoint: str,
         headers: dict[str, str],
         payload: dict[str, Any],
         extra_keys: list[str],
+        on_chunk: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
-        resp = client.post(endpoint, headers=headers, json=payload)
-        if resp.status_code in (400, 422) and extra_keys:
-            # 某些平台或强思考模型不支持关闭思考参数，自动去掉后重试一次
-            retry_payload = {k: v for k, v in payload.items() if k not in extra_keys}
-            logger.info("模型接口不接受 %s 参数（HTTP %s），自动降级重试", extra_keys, resp.status_code)
-            resp = client.post(endpoint, headers=headers, json=retry_payload)
+        """向 OpenAI 兼容接口发起 SSE 流式请求，实时回调增量可见文本并返回完整译文。"""
+        req_payload = dict(payload)
+        req_payload["stream"] = True
 
-        if resp.status_code == 429:
-            code, _ = self._extract_api_error(resp)
-            # 1113 属于余额/资源包/Key错配，重试无意义；其他 429 临时限流温和等待 1.2s 重试一次
-            if code != "1113":
-                time.sleep(1.2)
-                resp = client.post(endpoint, headers=headers, json=payload)
+        for attempt in range(3):
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            with self._http.stream("POST", endpoint, headers=headers, json=req_payload) as resp:
+                if resp.status_code in (400, 422) and extra_keys:
+                    resp.read()
+                    req_payload = {k: v for k, v in req_payload.items() if k not in extra_keys}
+                    extra_keys = []
+                    logger.info(
+                        "模型接口不接受思考开关参数（HTTP %s），自动降级重试",
+                        resp.status_code,
+                    )
+                    continue
 
-        if resp.status_code >= 400:
-            code, msg = self._extract_api_error(resp)
-            code_part = f" [错误码 {code}]" if code else ""
-            detail = msg or resp.reason_phrase or "请求失败"
-            raise RuntimeError(f"HTTP {resp.status_code}{code_part}：{detail}")
+                if resp.status_code == 429 and attempt == 0:
+                    body = resp.read()
+                    code, _ = self._extract_api_error_from_bytes(
+                        resp.status_code, resp.reason_phrase or "", body
+                    )
+                    if code != "1113":
+                        time.sleep(1.2)
+                        continue
+                    code_part = f" [错误码 {code}]" if code else ""
+                    _, msg = self._extract_api_error_from_bytes(
+                        resp.status_code, resp.reason_phrase or "", body
+                    )
+                    raise RuntimeError(f"HTTP 429{code_part}：{msg}")
 
-        content = resp.json()["choices"][0]["message"]["content"] or ""
-        return self._strip_think_tags(content)
+                if resp.status_code >= 400:
+                    body = resp.read()
+                    code, msg = self._extract_api_error_from_bytes(
+                        resp.status_code, resp.reason_phrase or "", body
+                    )
+                    code_part = f" [错误码 {code}]" if code else ""
+                    raise RuntimeError(f"HTTP {resp.status_code}{code_part}：{msg}")
 
-    def _translate_openai_batch(
-        self,
-        texts: list[str],
-        target: str,
-        cfg: dict[str, Any],
-        inplace: bool = False,
-    ) -> list[str]:
+                ctype = (resp.headers.get("content-type") or "").lower()
+                # 兼容某些代理/接口忽略 stream=true 直接返回普通 JSON
+                if "application/json" in ctype:
+                    body = resp.read()
+                    data = json.loads(body.decode("utf-8", errors="replace"))
+                    content = (
+                        data.get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content")
+                        or ""
+                    )
+                    cleaned = self._strip_think_tags(content)
+                    if cleaned and on_chunk is not None:
+                        on_chunk(cleaned)
+                    return cleaned
+
+                think_filter = _ThinkTagFilter()
+                collected: list[str] = []
+                for raw_line in resp.iter_lines():
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except Exception:
+                        continue
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if not piece:
+                        continue
+                    visible = think_filter.feed(piece)
+                    if visible:
+                        collected.append(visible)
+                        if on_chunk is not None:
+                            on_chunk(visible)
+
+                tail = think_filter.flush()
+                if tail:
+                    collected.append(tail)
+                    if on_chunk is not None:
+                        on_chunk(tail)
+                return "".join(collected).strip()
+
+        raise RuntimeError("模型请求重试后仍失败")
+
+    def _openai_endpoint_and_headers(
+        self, cfg: dict[str, Any]
+    ) -> tuple[str, dict[str, str], str, bool, bool]:
         base_url = (cfg.get("openai_base_url") or "https://open.bigmodel.cn/api/paas/v4").strip().rstrip("/")
         api_key = (cfg.get("openai_api_key") or "").strip()
         model = (cfg.get("openai_model") or "glm-4.7-flash").strip()
         explain_terms = bool(cfg.get("explain_terms", True))
         disable_thinking = bool(cfg.get("disable_thinking", True))
-
         endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        return endpoint, headers, model, explain_terms, disable_thinking
 
-        with httpx.Client(timeout=35.0, follow_redirects=True) as client:
-            if len(texts) == 1 and not inplace:
-                sys_prompt = self._build_openai_system_prompt(
-                    target, batch=False, explain_terms=explain_terms
-                )
-                payload: dict[str, Any] = {
-                    "model": model,
-                    "temperature": 0.2,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": texts[0]},
-                    ],
-                }
-                extra_keys = self._apply_disable_thinking(payload, endpoint, model, disable_thinking)
-                content = self._post_chat_completions(client, endpoint, headers, payload, extra_keys)
-                return [content]
+    def _translate_openai_single_stream(
+        self,
+        text: str,
+        target: str,
+        cfg: dict[str, Any],
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        endpoint, headers, model, explain_terms, disable_thinking = self._openai_endpoint_and_headers(cfg)
+        sys_prompt = self._build_openai_system_prompt(target, batch=False, explain_terms=explain_terms)
+        payload: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": text},
+            ],
+        }
+        extra_keys = self._apply_disable_thinking(payload, endpoint, model, disable_thinking)
 
-            sys_prompt = self._build_openai_system_prompt(
-                target, batch=True, explain_terms=explain_terms
-            )
-            payload = {
-                "model": model,
-                "temperature": 0.2,
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps(texts, ensure_ascii=False)},
-                ],
-            }
-            extra_keys = self._apply_disable_thinking(payload, endpoint, model, disable_thinking)
-            raw = self._post_chat_completions(client, endpoint, headers, payload, extra_keys)
-            # 去掉可能包裹的代码块
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, list) and len(parsed) == len(texts):
-                    return [str(x) for x in parsed]
-            except Exception:
-                pass
-            # JSON 解析失败则回退逐条翻译
-            out: list[str] = []
-            for t in texts:
-                out.extend(self._translate_openai_batch([t], target, cfg, inplace=False))
-            return out
+        acc: list[str] = []
 
-    def translate_batch(
+        def _on_chunk(piece: str) -> None:
+            acc.append(piece)
+            if on_delta is not None:
+                on_delta("".join(acc))
+
+        return self._stream_chat_completions(
+            endpoint,
+            headers,
+            payload,
+            extra_keys,
+            on_chunk=_on_chunk if on_delta is not None else None,
+            cancel_event=cancel_event,
+        )
+
+    def _translate_openai_batch_stream(
         self,
         texts: list[str],
+        target: str,
         cfg: dict[str, Any],
-        target_override: str | None = None,
-        inplace: bool = False,
+        on_item: Callable[[int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[str]:
+        """单请求流式翻译多个截图块：每收到完整一行 `idx|||译文` 立即回调，漏块再低并发(<=2)补翻。"""
+        n = len(texts)
+        if n == 0:
+            return []
+        if n == 1:
+            res = self._translate_openai_single_stream(
+                texts[0], target, cfg, on_delta=None, cancel_event=cancel_event
+            )
+            if on_item is not None and res:
+                on_item(0, res)
+            return [res]
+
+        endpoint, headers, model, explain_terms, disable_thinking = self._openai_endpoint_and_headers(cfg)
+        sys_prompt = self._build_openai_system_prompt(target, batch=True, explain_terms=explain_terms)
+
+        numbered_lines = [
+            f"{i}|||{re.sub(r'[\r\n]+', ' ', t).strip()}" for i, t in enumerate(texts)
+        ]
+        payload: dict[str, Any] = {
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": "\n".join(numbered_lines)},
+            ],
+        }
+        extra_keys = self._apply_disable_thinking(payload, endpoint, model, disable_thinking)
+
+        results: list[str | None] = [None] * n
+        line_buf = ""
+
+        def _handle_line(raw_line: str) -> None:
+            s = raw_line.strip()
+            if not s or s.startswith("```"):
+                return
+            m = _BATCH_LINE_RE.match(s)
+            if not m:
+                return
+            idx = int(m.group(1))
+            val = m.group(2).strip()
+            if 0 <= idx < n and val and results[idx] is None:
+                results[idx] = val
+                if on_item is not None:
+                    on_item(idx, val)
+
+        def _on_chunk(piece: str) -> None:
+            nonlocal line_buf
+            line_buf += piece
+            while "\n" in line_buf:
+                line, line_buf = line_buf.split("\n", 1)
+                _handle_line(line)
+
+        self._stream_chat_completions(
+            endpoint,
+            headers,
+            payload,
+            extra_keys,
+            on_chunk=_on_chunk,
+            cancel_event=cancel_event,
+        )
+        if line_buf.strip():
+            _handle_line(line_buf)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return [r or "" for r in results]
+
+        # 兜底：若极少数块未被模型按格式输出，用低并发（上限 2）补翻漏项，避免触发限流
+        missing = [i for i, r in enumerate(results) if r is None and texts[i].strip()]
+        if missing:
+            logger.info("批量流式翻译有 %d/%d 块未命中行格式，低并发补翻", len(missing), n)
+
+            def _fix_one(idx: int) -> tuple[int, str]:
+                if cancel_event is not None and cancel_event.is_set():
+                    return idx, ""
+                tr = self._translate_openai_single_stream(
+                    texts[idx], target, cfg, on_delta=None, cancel_event=cancel_event
+                )
+                return idx, tr
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(_fix_one, idx) for idx in missing]
+                for fut in as_completed(futs):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    idx, tr = fut.result()
+                    results[idx] = tr
+                    if on_item is not None and tr:
+                        on_item(idx, tr)
+
+        return [r or "" for r in results]
+
+    def _translate_non_openai_batch(
+        self, texts: list[str], target: str, provider: str
     ) -> tuple[list[str], str]:
-        """批量翻译文本，返回 (译文列表, 实际使用的引擎名)。"""
-        if not texts:
-            return [], "none"
-
-        combined = " ".join(t for t in texts if t.strip())
-        if not combined.strip():
-            return ["" for _ in texts], "none"
-
-        configured_target = target_override or cfg.get("target_lang", "auto")
-        target = resolve_target_lang(combined, configured_target)
-        provider = (cfg.get("provider") or "auto").lower()
-
-        if provider == "openai":
-            return self._translate_openai_batch(texts, target, cfg, inplace=inplace), "大模型API"
         if provider == "bing":
             return self._translate_bing_batch(texts, target), "Bing免费"
         if provider == "google":
             return self._translate_google_batch(texts, target), "Google免费"
 
-        # auto: Bing 优先，失败自动切 Google
         last_err: Exception | None = None
         try:
             return self._translate_bing_batch(texts, target), "Bing免费"
@@ -335,11 +649,140 @@ class TranslatorEngine:
             logger.warning("Google 翻译也失败: %s", exc)
             raise RuntimeError(f"翻译失败（Bing/Google 均不可用）：{last_err} / {exc}") from exc
 
-    def translate(
-        self, text: str, cfg: dict[str, Any], target_override: str | None = None
+    def translate_stream(
+        self,
+        text: str,
+        cfg: dict[str, Any],
+        target_override: str | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, str]:
+        """单条文本流式翻译（带本地缓存），返回 (完整译文, 实际引擎名)。"""
         clean = (text or "").strip()
         if not clean:
             return "", "none"
-        res, used = self.translate_batch([clean], cfg, target_override=target_override)
-        return (res[0] if res else ""), used
+
+        configured_target = target_override or cfg.get("target_lang", "auto")
+        target = resolve_target_lang(clean, configured_target)
+        provider = (cfg.get("provider") or "auto").lower()
+
+        cache_key = self._make_cache_key(clean, target, cfg, inplace=False)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            if on_delta is not None:
+                on_delta(cached)
+            label = "大模型API·缓存" if provider == "openai" else "本地缓存"
+            return cached, label
+
+        if provider == "openai":
+            res = self._translate_openai_single_stream(
+                clean, target, cfg, on_delta=on_delta, cancel_event=cancel_event
+            )
+            if res and not (cancel_event is not None and cancel_event.is_set()):
+                self._cache.put(cache_key, res)
+            return res, "大模型API"
+
+        res_list, used = self._translate_non_openai_batch([clean], target, provider)
+        res = res_list[0] if res_list else ""
+        if res:
+            self._cache.put(cache_key, res)
+            if on_delta is not None:
+                on_delta(res)
+        return res, used
+
+    def translate_batch_stream(
+        self,
+        texts: list[str],
+        cfg: dict[str, Any],
+        target_override: str | None = None,
+        inplace: bool = True,
+        on_item: Callable[[int, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[list[str], str]:
+        """批量流式翻译（带逐块缓存）：命中缓存的块立即回调，未命中的块单请求流式逐块返回。"""
+        if not texts:
+            return [], "none"
+
+        combined = " ".join(t for t in texts if t.strip())
+        if not combined.strip():
+            return ["" for _ in texts], "none"
+
+        configured_target = target_override or cfg.get("target_lang", "auto")
+        target = resolve_target_lang(combined, configured_target)
+        provider = (cfg.get("provider") or "auto").lower()
+
+        results: list[str] = [""] * len(texts)
+        missing_indices: list[int] = []
+        missing_texts: list[str] = []
+        cache_keys: dict[int, str] = {}
+
+        for i, t in enumerate(texts):
+            clean = (t or "").strip()
+            if not clean:
+                continue
+            ck = self._make_cache_key(clean, target, cfg, inplace=inplace)
+            cache_keys[i] = ck
+            cached = self._cache.get(ck)
+            if cached is not None:
+                results[i] = cached
+                if on_item is not None:
+                    on_item(i, cached)
+            else:
+                missing_indices.append(i)
+                missing_texts.append(clean)
+
+        if not missing_indices:
+            label = "大模型API·缓存" if provider == "openai" else "本地缓存"
+            return results, label
+
+        if provider == "openai":
+            def _on_sub_item(sub_idx: int, translated: str) -> None:
+                orig_idx = missing_indices[sub_idx]
+                results[orig_idx] = translated
+                self._cache.put(cache_keys[orig_idx], translated)
+                if on_item is not None:
+                    on_item(orig_idx, translated)
+
+            sub_results = self._translate_openai_batch_stream(
+                missing_texts,
+                target,
+                cfg,
+                on_item=_on_sub_item,
+                cancel_event=cancel_event,
+            )
+            for sub_idx, tr in enumerate(sub_results):
+                orig_idx = missing_indices[sub_idx]
+                if not results[orig_idx] and tr:
+                    results[orig_idx] = tr
+                    self._cache.put(cache_keys[orig_idx], tr)
+            self._cache.flush()
+            return results, "大模型API"
+
+        sub_results, used = self._translate_non_openai_batch(missing_texts, target, provider)
+        for sub_idx, tr in enumerate(sub_results):
+            orig_idx = missing_indices[sub_idx]
+            results[orig_idx] = tr
+            if tr:
+                self._cache.put(cache_keys[orig_idx], tr)
+                if on_item is not None:
+                    on_item(orig_idx, tr)
+        self._cache.flush()
+        return results, used
+
+    def translate_batch(
+        self,
+        texts: list[str],
+        cfg: dict[str, Any],
+        target_override: str | None = None,
+        inplace: bool = False,
+    ) -> tuple[list[str], str]:
+        """兼容旧接口的批量翻译方法。"""
+        return self.translate_batch_stream(
+            texts, cfg, target_override=target_override, inplace=inplace
+        )
+
+    def translate(
+        self, text: str, cfg: dict[str, Any], target_override: str | None = None
+    ) -> tuple[str, str]:
+        """兼容旧接口的单条翻译方法。"""
+        return self.translate_stream(text, cfg, target_override=target_override)

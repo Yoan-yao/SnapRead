@@ -17,14 +17,26 @@ _VALUE_NAME = "SnapRead"
 
 def _build_launch_command() -> str:
     if getattr(sys, "frozen", False):
-        return f'"{Path(sys.executable).resolve()}"'
+        return f'"{Path(sys.executable).resolve()}" --autostart'
     pythonw = APP_ROOT / ".venv" / "Scripts" / "pythonw.exe"
     if not pythonw.exists():
         exe = Path(sys.executable)
         cand = exe.with_name("pythonw.exe")
         pythonw = cand if cand.exists() else exe
     main_py = APP_ROOT / "main.py"
-    return f'"{pythonw}" "{main_py}"'
+    return f'"{pythonw}" "{main_py}" --autostart'
+
+
+def sync_autostart_command_if_enabled() -> None:
+    """若当前已开启开机自启且旧注册表项缺少 --autostart 参数，自动静默补齐。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, _VALUE_NAME)
+        val_str = str(val or "")
+        if str(APP_ROOT).lower() in val_str.lower() and "--autostart" not in val_str.lower():
+            set_autostart_enabled(True)
+    except Exception:
+        pass
 
 
 def is_autostart_enabled() -> bool:

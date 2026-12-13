@@ -135,6 +135,20 @@ def _merge_same_line(blocks: list[OcrBlock]) -> list[OcrBlock]:
     return merged
 
 
+def _is_standalone_list_item(text: str) -> bool:
+    """判断单行文本是否更像独立的文件名、标识符或短菜单标签，而非跨行正文。"""
+    s = text.strip()
+    if not s:
+        return True
+    # 以项目常见前缀/列表符号开头
+    if re.match(r"^\s*([•·\-*._]|\d+[.)、])\s*", s):
+        return True
+    # 单个英文/代码标识符（无空格，如 app / assets / cache / logs / recordings / config.json）
+    if " " not in s and re.fullmatch(r"[A-Za-z0-9_.\-/\\:]+", s):
+        return True
+    return False
+
+
 def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
     """先合并同行碎片，再按行距与左对齐/重叠关系合并自然段，提升翻译连贯性。"""
     if len(blocks) <= 1:
@@ -146,6 +160,8 @@ def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
     paragraphs: list[OcrBlock] = []
     for line in lines:
         attached = False
+        line_is_label = _is_standalone_list_item(line.text)
+
         for para in reversed(paragraphs):
             last_box = para.line_boxes[-1]
             last_x, last_y, last_w, last_h = last_box
@@ -169,8 +185,18 @@ def merge_paragraphs(blocks: list[OcrBlock]) -> list[OcrBlock]:
             if not horiz_ok:
                 continue
 
-            # 避免把明显的标题/孤立短标签合并进下一段
-            if re.match(r"^\s*([•·\-*]|\d+[.)、])\s*", line.text):
+            # 避免把文件名列表、侧边栏菜单等独立短标签误合并成同一自然段
+            if line_is_label:
+                continue
+            if len(para.line_boxes) == 1 and _is_standalone_list_item(para.text):
+                continue
+            # 两行都很短（如短菜单项），且上一行没有宽到像自然段折行，不强行合并
+            if (
+                len(para.line_boxes) == 1
+                and last_w < ref_h * 8.5
+                and line.w < ref_h * 8.5
+                and not para.text.rstrip().endswith((",", "，", "、", "-", "—"))
+            ):
                 continue
 
             para.text = _join_texts(para.text, line.text)
@@ -200,6 +226,23 @@ class OcrEngine:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._ocr = None
+        self._prewarming = False
+
+    def prewarm(self) -> None:
+        """在后台守护线程中提前加载 RapidOCR 模型，消除首次截图冷启动等待。"""
+        if self._ocr is not None or self._prewarming:
+            return
+        self._prewarming = True
+
+        def _worker() -> None:
+            try:
+                self._ensure_loaded()
+            except Exception as exc:
+                logger.warning("后台预热 RapidOCR 失败: %s", exc)
+            finally:
+                self._prewarming = False
+
+        threading.Thread(target=_worker, name="RapidOCR-Prewarm", daemon=True).start()
 
     def _ensure_loaded(self):
         if self._ocr is None:

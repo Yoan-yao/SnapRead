@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from PySide6.QtCore import QEvent, QPoint, QThread, Qt, Signal
 from PySide6.QtGui import QCursor, QGuiApplication
@@ -21,9 +22,11 @@ from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
 logger = logging.getLogger(__name__)
+_DETACHED_WORKERS: set[QThread] = set()
 
 
 class _TranslateWorker(QThread):
+    partial = Signal(str)
     done = Signal(str, str)  # translated, engine_name
     failed = Signal(str)
 
@@ -32,14 +35,25 @@ class _TranslateWorker(QThread):
         self._text = text
         self._translator = translator
         self._cfg = cfg
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
-            translated, used = self._translator.translate(self._text, self._cfg.translator)
-            self.done.emit(translated, used)
+            translated, used = self._translator.translate_stream(
+                self._text,
+                self._cfg.translator,
+                on_delta=lambda text: self.partial.emit(text) if not self._cancel_event.is_set() else None,
+                cancel_event=self._cancel_event,
+            )
+            if not self._cancel_event.is_set():
+                self.done.emit(translated, used)
         except Exception as exc:
-            logger.warning("划词翻译失败: %s", exc)
-            self.failed.emit(str(exc))
+            if not self._cancel_event.is_set():
+                logger.warning("划词翻译失败: %s", exc)
+                self.failed.emit(str(exc))
 
 
 class PopupBubble(QWidget):
@@ -189,14 +203,26 @@ class PopupBubble(QWidget):
         self.raise_()
         self.activateWindow()
 
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.quit()
-            self._worker.wait(200)
+        self._detach_current_worker()
 
         self._worker = _TranslateWorker(self._source_text, self._translator, self._cfg)
+        self._worker.partial.connect(self._on_partial)
         self._worker.done.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
+
+    def _detach_current_worker(self) -> None:
+        w = self._worker
+        self._worker = None
+        if w is not None and w.isRunning():
+            w.cancel()
+            for sig in (w.partial, w.done, w.failed):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            _DETACHED_WORKERS.add(w)
+            w.finished.connect(lambda worker=w: _DETACHED_WORKERS.discard(worker))
 
     def _move_near_cursor(self) -> None:
         cursor = QCursor.pos()
@@ -209,6 +235,11 @@ class PopupBubble(QWidget):
         if y + self.height() > avail.bottom():
             y = max(avail.top(), cursor.y() - self.height() - 12)
         self.move(x, y)
+
+    def _on_partial(self, text: str) -> None:
+        self._translated_text = text
+        self._result_edit.setPlainText(text)
+        self._engine_lbl.setText("生成中...")
 
     def _on_done(self, translated: str, used: str) -> None:
         self._translated_text = translated
@@ -246,6 +277,10 @@ class PopupBubble(QWidget):
             from PySide6.QtCore import QTimer
 
             QTimer.singleShot(1200, lambda: self._btn_copy.setText("复制译文"))
+
+    def hideEvent(self, event) -> None:
+        self._detach_current_worker()
+        super().hideEvent(event)
 
     def changeEvent(self, event) -> None:
         if (

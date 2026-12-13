@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -27,7 +29,11 @@ TARGET_OPTIONS = [
 ]
 
 
+_DETACHED_WORKERS: set[QThread] = set()
+
+
 class _ManualTranslateWorker(QThread):
+    partial = Signal(str)
     done = Signal(str, str)
     failed = Signal(str)
 
@@ -43,17 +49,25 @@ class _ManualTranslateWorker(QThread):
         self._target = target
         self._translator = translator
         self._cfg = cfg
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
-            res, used = self._translator.translate(
+            res, used = self._translator.translate_stream(
                 self._text,
                 self._cfg.translator,
                 target_override=self._target,
+                on_delta=lambda text: self.partial.emit(text) if not self._cancel_event.is_set() else None,
+                cancel_event=self._cancel_event,
             )
-            self.done.emit(res, used)
+            if not self._cancel_event.is_set():
+                self.done.emit(res, used)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if not self._cancel_event.is_set():
+                self.failed.emit(str(exc))
 
 
 class MainWindow(QWidget):
@@ -201,14 +215,31 @@ class MainWindow(QWidget):
         self._btn_translate.setEnabled(False)
         target = self._lang_combo.currentData()
 
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.quit()
-            self._worker.wait(200)
+        self._detach_current_worker()
+        self._dst_edit.clear()
 
         self._worker = _ManualTranslateWorker(text, target, self._translator, self._cfg)
+        self._worker.partial.connect(self._on_partial)
         self._worker.done.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
+
+    def _detach_current_worker(self) -> None:
+        w = self._worker
+        self._worker = None
+        if w is not None and w.isRunning():
+            w.cancel()
+            for sig in (w.partial, w.done, w.failed):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            _DETACHED_WORKERS.add(w)
+            w.finished.connect(lambda worker=w: _DETACHED_WORKERS.discard(worker))
+
+    def _on_partial(self, text: str) -> None:
+        self._dst_edit.setPlainText(text)
+        self._status_lbl.setText("正在生成...")
 
     def _on_done(self, translated: str, used: str) -> None:
         self._dst_edit.setPlainText(translated)

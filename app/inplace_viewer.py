@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Callable
 
 import numpy as np
@@ -87,6 +88,19 @@ def _sample_bg_color(arr_rgb: np.ndarray, x: int, y: int, w: int, h: int) -> tup
     return 250, 250, 250
 
 
+def _compute_right_limit(blk: OcrBlock, all_blocks: list[OcrBlock], img_w: int) -> int:
+    """计算该文字块向右可安全延伸的最大 X 坐标（不撞到同行右侧其他文字块或图边缘）。"""
+    limit = img_w - 4
+    for other in all_blocks:
+        if other is blk:
+            continue
+        # 只要在垂直方向有重叠且位于当前块右侧，就以此为右边界
+        overlap_y = min(blk.y2, other.y2) - max(blk.y, other.y)
+        if overlap_y > 0 and other.x >= blk.x2 - 2:
+            limit = min(limit, other.x - 6)
+    return max(blk.x + blk.w, limit)
+
+
 def _pick_font_and_rect(
     text: str,
     box_w: int,
@@ -96,16 +110,32 @@ def _pick_font_and_rect(
     img_h: int,
     box_x: int,
     box_y: int,
-) -> tuple[QFont, QRectF]:
-    """为译文自适应字号和换行，保证尽量贴合原框且不截断文字。"""
-    max_px = max(12, min(int(avg_line_h * 0.92), 42))
-    min_px = 11
-    avail_w = max(box_w, min(int(box_w * 1.18), img_w - box_x - 4))
-    avail_w = max(avail_w, 36)
+    is_single_line: bool,
+    right_limit: int,
+) -> tuple[QFont, QRectF, bool]:
+    """为译文自适应字号与区域：单行优先利用右侧空位单行展开，避免折行压住下一行或截断字顶。"""
+    max_px = max(11, min(int(avg_line_h * 0.88), 38))
+    min_px = 10
+    free_w = max(box_w, right_limit - box_x)
 
     font = QFont("Microsoft YaHei UI")
-    opt = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-    opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+
+    # 单行块：优先在右侧安全空位内保持单行，不强行折行撑高
+    if is_single_line and "\n" not in text:
+        for px in range(max_px, min_px - 1, -1):
+            font.setPixelSize(px)
+            fm = QFontMetrics(font)
+            text_w = fm.horizontalAdvance(text) + 4
+            if text_w <= free_w:
+                line_h = max(box_h, fm.height() + 2)
+                cy = box_y + box_h / 2.0
+                top_y = max(0.0, min(cy - line_h / 2.0, float(img_h - line_h)))
+                draw_w = min(float(max(box_w, text_w)), float(free_w))
+                return QFont(font), QRectF(float(box_x), top_y, max(20.0, draw_w), float(line_h)), True
+
+    # 多行段落或极长单行回退：在可用宽度内自动换行
+    avail_w = max(box_w, min(free_w, max(int(box_w * 1.18), min(free_w, 260))))
+    avail_w = max(avail_w, 36)
 
     best_font = QFont("Microsoft YaHei UI")
     best_font.setPixelSize(min_px)
@@ -115,35 +145,35 @@ def _pick_font_and_rect(
         font.setPixelSize(px)
         fm = QFontMetrics(font)
         bound = fm.boundingRect(
-            QRect(0, 0, int(avail_w - 6), 10000),
+            QRect(0, 0, int(avail_w - 2), 10000),
             Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
             text,
         )
         if bound.height() <= box_h + 4:
             best_font = QFont(font)
-            best_h = float(max(box_h, bound.height() + 4))
+            best_h = float(max(box_h, bound.height() + 2))
             break
     else:
-        # 最小字号仍超出原框高度时，允许背景块向下温和延展避免截断
         best_font.setPixelSize(min_px)
         fm = QFontMetrics(best_font)
         bound = fm.boundingRect(
-            QRect(0, 0, int(avail_w - 6), 10000),
+            QRect(0, 0, int(avail_w - 2), 10000),
             Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
             text,
         )
-        best_h = float(min(max(box_h, bound.height() + 6), img_h - box_y - 2))
+        best_h = float(min(max(box_h, bound.height() + 4), img_h - box_y - 2))
 
     draw_w = min(float(avail_w), float(img_w - box_x - 2))
-    return best_font, QRectF(float(box_x), float(box_y), max(24.0, draw_w), max(16.0, best_h))
+    return best_font, QRectF(float(box_x), float(box_y), max(24.0, draw_w), max(16.0, best_h)), False
 
 
 def render_inplace_pixmap(
     base_image: Image.Image,
     blocks: list[OcrBlock],
     dpr: float = 1.0,
+    only_translated: bool = False,
 ) -> tuple[QPixmap, list[QRectF]]:
-    """在原图上抹除原文并原位绘制译文，返回 (译文图 QPixmap, 每块在物理像素下的实际绘制区域)。"""
+    """在原图上无缝抹除原文并原位绘制译文，返回 (译文图 QPixmap, 每块在物理像素下的实际绘制区域)。"""
     rgb = base_image.convert("RGB")
     arr_rgb = np.array(rgb)
     pm = pil_to_qpixmap(rgb, dpr=1.0)
@@ -154,16 +184,20 @@ def render_inplace_pixmap(
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
     for blk in blocks:
+        if only_translated and not blk.translated.strip():
+            rendered_rects.append(QRectF())
+            continue
+
         r, g, b = _sample_bg_color(arr_rgb, blk.x, blk.y, blk.w, blk.h)
-        bg_color = QColor(r, g, b, 245)
+        bg_color = QColor(r, g, b, 255)
         lum = 0.299 * r + 0.587 * g + 0.114 * b
         fg_color = QColor("#111827") if lum > 140 else QColor("#F9FAFB")
 
-        # 1. 先遮盖每一条原始 OCR 行框，确保原文无残留
+        # 1. 无边框纯背景色抹平每一条原始 OCR 行框，完全融入原图
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(bg_color)
         for lx, ly, lw, lh in blk.line_boxes:
-            pad_x = 3
+            pad_x = 2
             pad_y = 2
             rect_line = QRectF(
                 max(0, lx - pad_x),
@@ -171,11 +205,13 @@ def render_inplace_pixmap(
                 min(rgb.width - max(0, lx - pad_x), lw + pad_x * 2),
                 min(rgb.height - max(0, ly - pad_y), lh + pad_y * 2),
             )
-            painter.drawRoundedRect(rect_line, 3.0, 3.0)
+            painter.drawRect(rect_line)
 
         avg_lh = max(12, int(sum(lb[3] for lb in blk.line_boxes) / max(1, len(blk.line_boxes))))
         trans_text = (blk.translated or blk.text).strip()
-        font, draw_rect = _pick_font_and_rect(
+        is_single_line = len(blk.line_boxes) == 1
+        right_limit = _compute_right_limit(blk, blocks, rgb.width)
+        font, draw_rect, single_line_fit = _pick_font_and_rect(
             trans_text,
             blk.w,
             blk.h,
@@ -184,22 +220,31 @@ def render_inplace_pixmap(
             rgb.height,
             blk.x,
             blk.y,
+            is_single_line=is_single_line,
+            right_limit=right_limit,
         )
 
-        # 2. 绘制整体柔和底板，保证段落阅读清晰
-        bg_rect = draw_rect.adjusted(-2, -1, 2, 1)
+        # 2. 用无边框纯背景色覆盖译文绘制区（不再画白色卡片小框边框）
+        erase_rect = draw_rect.adjusted(-1, -1, 1, 1)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(bg_color)
-        painter.setPen(QPen(QColor(0, 0, 0, 22) if lum > 140 else QColor(255, 255, 255, 28), 1))
-        painter.drawRoundedRect(bg_rect, 4.0, 4.0)
+        painter.drawRect(erase_rect)
 
-        # 3. 写入译文
+        # 3. 直接写入译文
         painter.setFont(font)
         painter.setPen(fg_color)
-        opt = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        painter.drawText(draw_rect.adjusted(3, 1, -3, -1), trans_text, opt)
+        if single_line_fit:
+            painter.drawText(
+                draw_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                trans_text,
+            )
+        else:
+            opt = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+            painter.drawText(draw_rect, trans_text, opt)
 
-        rendered_rects.append(bg_rect)
+        rendered_rects.append(draw_rect)
 
     painter.end()
     pm.setDevicePixelRatio(dpr)
@@ -207,6 +252,8 @@ def render_inplace_pixmap(
 
 
 class _InPlaceWorker(QThread):
+    ocr_ready = Signal(list)  # blocks
+    block_translated = Signal(int, str)  # idx, translated
     finished_ok = Signal(list, str)  # blocks, provider_name
     failed = Signal(str)
 
@@ -222,24 +269,48 @@ class _InPlaceWorker(QThread):
         self._ocr = ocr_engine
         self._translator = translator
         self._cfg = cfg
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
             merge = bool(self._cfg.ocr.get("merge_paragraphs", True))
             blocks = self._ocr.recognize(self._image, merge=merge)
+            if self._cancel_event.is_set():
+                return
             if not blocks:
                 self.failed.emit("未识别到文字内容")
                 return
+            self.ocr_ready.emit(blocks)
+
             texts = [b.text for b in blocks]
-            translated_list, used = self._translator.translate_batch(
-                texts, self._cfg.translator, inplace=True
+
+            def _on_item(idx: int, translated: str) -> None:
+                if self._cancel_event.is_set():
+                    return
+                if 0 <= idx < len(blocks):
+                    blocks[idx].translated = translated
+                    self.block_translated.emit(idx, translated)
+
+            translated_list, used = self._translator.translate_batch_stream(
+                texts,
+                self._cfg.translator,
+                inplace=True,
+                on_item=_on_item,
+                cancel_event=self._cancel_event,
             )
+            if self._cancel_event.is_set():
+                return
             for blk, tr in zip(blocks, translated_list):
-                blk.translated = tr
+                if tr:
+                    blk.translated = tr
             self.finished_ok.emit(blocks, used)
         except Exception as exc:
-            logger.exception("截图原位翻译任务失败")
-            self.failed.emit(str(exc))
+            if not self._cancel_event.is_set():
+                logger.exception("截图原位翻译任务失败")
+                self.failed.emit(str(exc))
 
 
 class _ImageCanvas(QWidget):
@@ -255,7 +326,8 @@ class _ImageCanvas(QWidget):
         self._blocks: list[OcrBlock] = []
         self._rects_px: list[QRectF] = []
         self._hover_idx = -1
-        self._status_text = "正在离线识字并翻译..."
+        self._status_text = "正在识别文字..."
+        self._progress_text = ""
         self._toast_text = ""
 
         logical_w = max(16, int(round(orig_pm.width() / dpr)))
@@ -263,14 +335,34 @@ class _ImageCanvas(QWidget):
         self.setFixedSize(logical_w, logical_h)
         self.setMouseTracking(True)
 
+    def set_status(self, message: str) -> None:
+        self._status_text = message
+        self.update()
+
+    def set_partial_result(
+        self,
+        trans_pm: QPixmap,
+        blocks: list[OcrBlock],
+        rects_px: list[QRectF],
+        progress_text: str,
+    ) -> None:
+        self._trans_pm = trans_pm
+        self._blocks = blocks
+        self._rects_px = rects_px
+        self._status_text = ""
+        self._progress_text = progress_text
+        self.update()
+
     def set_result(self, trans_pm: QPixmap, blocks: list[OcrBlock], rects_px: list[QRectF]) -> None:
         self._trans_pm = trans_pm
         self._blocks = blocks
         self._rects_px = rects_px
         self._status_text = ""
+        self._progress_text = ""
         self.update()
 
     def set_error(self, message: str) -> None:
+        self._progress_text = ""
         self._status_text = message
         self.update()
 
@@ -363,19 +455,20 @@ class _ImageCanvas(QWidget):
             painter.setPen(QColor("#F9FAFB"))
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._status_text)
 
-        # 轻量 Toast
-        if self._toast_text:
+        # 轻量 Toast 或流式翻译进度条（不遮挡已译内容）
+        badge_text = self._toast_text or self._progress_text
+        if badge_text:
             font = QFont("Microsoft YaHei UI", 9)
             painter.setFont(font)
             fm = QFontMetrics(font)
-            tw = fm.horizontalAdvance(self._toast_text) + 20
+            tw = min(self.width() - 16, fm.horizontalAdvance(badge_text) + 20)
             th = 26
             pill = QRectF((self.width() - tw) / 2, 10, tw, th)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(17, 24, 39, 220))
             painter.drawRoundedRect(pill, 6.0, 6.0)
             painter.setPen(QColor("#F9FAFB"))
-            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge_text)
 
 
 class _InPlaceToolbar(QWidget):
@@ -563,6 +656,8 @@ class InPlaceViewer(QWidget):
         self._tts.state_changed.connect(self._on_tts_state)
 
         self._worker = _InPlaceWorker(image, ocr_engine, translator, cfg)
+        self._worker.ocr_ready.connect(self._on_ocr_ready)
+        self._worker.block_translated.connect(self._on_block_translated)
         self._worker.finished_ok.connect(self._on_worker_done)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
@@ -602,6 +697,23 @@ class InPlaceViewer(QWidget):
         self.move(self.pos() + delta)
         if self._toolbar is not None:
             self._toolbar.move(self._toolbar.pos() + delta)
+
+    def _on_ocr_ready(self, blocks: list[OcrBlock]) -> None:
+        self._blocks = blocks
+        self._canvas.set_status(f"已识别 {len(blocks)} 处，正在翻译...")
+
+    def _on_block_translated(self, idx: int, text: str) -> None:
+        if 0 <= idx < len(self._blocks):
+            self._blocks[idx].translated = text
+        done_cnt = sum(1 for b in self._blocks if b.translated.strip())
+        total = len(self._blocks)
+        trans_pm, rects_px = render_inplace_pixmap(
+            self._image, self._blocks, dpr=self._dpr, only_translated=True
+        )
+        self._trans_pm = trans_pm
+        self._canvas.set_partial_result(
+            trans_pm, self._blocks, rects_px, f"正在翻译 {done_cnt}/{total}..."
+        )
 
     def _on_worker_done(self, blocks: list[OcrBlock], provider_name: str) -> None:
         self._blocks = blocks
@@ -731,11 +843,17 @@ class InPlaceViewer(QWidget):
         except Exception:
             pass
         if self._worker.isRunning():
-            try:
-                self._worker.finished_ok.disconnect()
-                self._worker.failed.disconnect()
-            except Exception:
-                pass
+            self._worker.cancel()
+            for sig in (
+                self._worker.ocr_ready,
+                self._worker.block_translated,
+                self._worker.finished_ok,
+                self._worker.failed,
+            ):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
             _DETACHED_WORKERS.add(self._worker)
             w = self._worker
             w.finished.connect(lambda: _DETACHED_WORKERS.discard(w))
