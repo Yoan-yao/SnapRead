@@ -23,6 +23,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QWidget
 
 from .screen_recorder import compute_physical_capture_rect
+from .theme import build_bar_decor_widget, build_floating_bar_qss, get_theme
 
 
 def qpixmap_to_pil(pm: QPixmap) -> Image.Image:
@@ -55,7 +56,7 @@ class ScreenshotOverlay(QWidget):
 
     HANDLE_SIZE = 8
 
-    def __init__(self) -> None:
+    def __init__(self, theme_id: str = "default") -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -64,6 +65,7 @@ class ScreenshotOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setMouseTracking(True)
+        self._theme = get_theme(theme_id)
 
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         self._screen_geom: QRect = screen.geometry()
@@ -112,47 +114,15 @@ class ScreenshotOverlay(QWidget):
 
     def _create_toolbar(self) -> QFrame:
         bar = QFrame(self)
-        bar.setStyleSheet(
-            """
-            QFrame {
-                background-color: #1F2937;
-                border: 1px solid #374151;
-                border-radius: 8px;
-            }
-            QPushButton {
-                background-color: transparent;
-                color: #F3F4F6;
-                border: none;
-                border-radius: 5px;
-                padding: 5px 9px;
-                font-family: "Microsoft YaHei UI";
-                font-size: 12px;
-            }
-            QPushButton:hover { background-color: #374151; }
-            QPushButton:checked { background-color: #2563EB; color: #FFFFFF; }
-            QPushButton#btnTranslate {
-                background-color: #2563EB;
-                color: #FFFFFF;
-                font-weight: 600;
-            }
-            QPushButton#btnTranslate:hover { background-color: #1D4ED8; }
-            QPushButton#btnCopy {
-                background-color: #10B981;
-                color: #FFFFFF;
-                font-weight: 600;
-            }
-            QPushButton#btnCopy:hover { background-color: #059669; }
-            QPushButton#btnRecord {
-                background-color: #DC2626;
-                color: #FFFFFF;
-                font-weight: 600;
-            }
-            QPushButton#btnRecord:hover { background-color: #B91C1C; }
-            """
-        )
+        bar.setObjectName("floatingBar")
+        bar.setStyleSheet(build_floating_bar_qss(self._theme, ghost_buttons=True, btn_padding="5px 9px"))
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(4)
+
+        decor = build_bar_decor_widget(self._theme, bar)
+        if decor is not None:
+            lay.addWidget(decor)
 
         self._btn_rect = QPushButton("□ 矩形", bar)
         self._btn_rect.setCheckable(True)
@@ -172,7 +142,7 @@ class ScreenshotOverlay(QWidget):
         sep = QFrame(bar)
         sep.setFrameShape(QFrame.Shape.VLine)
         sep.setFixedWidth(1)
-        sep.setStyleSheet("background-color: #4B5563;")
+        sep.setStyleSheet(f"background-color: {self._theme.bar_sep};")
 
         self._btn_translate = QPushButton("译 原位翻译", bar)
         self._btn_translate.setObjectName("btnTranslate")
@@ -614,6 +584,7 @@ class ScreenshotOverlay(QWidget):
         painter.drawPixmap(0, 0, self._orig_pm)
 
         # 2. 绘制半透明暗色遮罩（挖空选区）
+        pr, pg, pb, pa = self._theme.pill_bg_rgba
         if self._sel.isNull():
             painter.fillRect(self.rect(), QColor(0, 0, 0, 115))
             # 顶部操作提示条
@@ -623,9 +594,9 @@ class ScreenshotOverlay(QWidget):
             tw = painter.fontMetrics().horizontalAdvance(tip) + 28
             pill = QRectF((self.width() - tw) / 2, 18, tw, 32)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(17, 24, 39, 215))
-            painter.drawRoundedRect(pill, 8.0, 8.0)
-            painter.setPen(QColor("#F9FAFB"))
+            painter.setBrush(QColor(pr, pg, pb, pa))
+            painter.drawRoundedRect(pill, float(self._theme.bar_radius), float(self._theme.bar_radius))
+            painter.setPen(QColor(self._theme.pill_text))
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, tip)
             return
 
@@ -642,12 +613,12 @@ class ScreenshotOverlay(QWidget):
         painter.restore()
 
         # 4. 选区高亮边框与 8 个拖拽手柄
-        painter.setPen(QPen(QColor("#3B82F6"), 2))
+        painter.setPen(QPen(QColor(self._theme.sel_border), 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(self._sel)
 
-        painter.setPen(QPen(QColor("#FFFFFF"), 1))
-        painter.setBrush(QColor("#3B82F6"))
+        painter.setPen(QPen(QColor(self._theme.sel_handle_border), 1.2))
+        painter.setBrush(QColor(self._theme.sel_handle_fill))
         for rect in self._handle_rects().values():
             painter.drawRect(rect)
 
@@ -664,7 +635,7 @@ class ScreenshotOverlay(QWidget):
         if by < 4:
             by = self._sel.top() + 6
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(17, 24, 39, 210))
-        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 4.0, 4.0)
-        painter.setPen(QColor("#F9FAFB"))
+        painter.setBrush(QColor(pr, pg, pb, pa))
+        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 5.0, 5.0)
+        painter.setPen(QColor(self._theme.pill_text))
         painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, badge)

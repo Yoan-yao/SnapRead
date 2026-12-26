@@ -53,12 +53,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "fps": 24,
         "gif_fps": 12,
         "draw_cursor": True,
+        "record_system_audio": True,  # 录制电脑内部系统声音（WASAPI Loopback，仅 MP4 有效）
+        "record_mic_audio": False,  # 录制麦克风人声（仅 MP4 有效）
+        "mic_device_id": "",  # 留空默认使用 Windows 默认麦克风
+        "system_volume": 1.0,  # 系统声音音量倍率 (0.25 ~ 1.0)
+        "mic_gain": 3.2,  # 麦克风增益倍率 (默认 3.2 ≈ +10dB，解决无线麦/耳麦偏小问题)
+        "duck_system_audio": True,  # 说话时自动平滑压低系统声音（人声优先）
         "save_dir": "",  # 留空默认保存到 SnapRead/recordings
     },
     "screenshot": {
         "save_mode": "ask",  # ask (弹窗另存为) | auto (一键静默保存)
         "also_save_on_copy": False,  # 点复制剪贴板时是否顺带保存一份文件
         "save_dir": "",  # 留空默认保存到 SnapRead/screenshots
+    },
+    "ui": {
+        "theme": "default",  # default | macos | christmas | minimal_white
     },
 }
 
@@ -136,3 +145,11 @@ class AppConfig:
     @property
     def screenshot(self) -> dict[str, Any]:
         return self.data["screenshot"]
+
+    @property
+    def ui(self) -> dict[str, Any]:
+        return self.data["ui"]
+
+    @property
+    def theme_id(self) -> str:
+        return str(self.data.get("ui", {}).get("theme") or "default")

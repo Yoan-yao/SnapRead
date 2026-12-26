@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import AppConfig
+from .theme import build_bar_decor_widget, build_popup_bubble_qss, get_theme
 from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
@@ -91,68 +92,31 @@ class PopupBubble(QWidget):
 
         card = QFrame(self)
         card.setObjectName("card")
-        card.setStyleSheet(
-            """
-            QFrame#card {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 10px;
-            }
-            QLabel#origLbl {
-                color: #64748B;
-                font-family: "Microsoft YaHei UI";
-                font-size: 12px;
-                padding: 2px 4px;
-            }
-            QTextEdit {
-                background-color: #F8FAFC;
-                color: #0F172A;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-                padding: 6px;
-                font-family: "Microsoft YaHei UI";
-                font-size: 13px;
-            }
-            QPushButton {
-                background-color: #F1F5F9;
-                color: #1E293B;
-                border: none;
-                border-radius: 5px;
-                padding: 4px 8px;
-                font-family: "Microsoft YaHei UI";
-                font-size: 12px;
-            }
-            QPushButton:hover { background-color: #E2E8F0; }
-            QPushButton:checked { background-color: #2563EB; color: #FFFFFF; }
-            QLabel#engineLbl {
-                color: #94A3B8;
-                font-family: "Microsoft YaHei UI";
-                font-size: 11px;
-            }
-            """
-        )
+        self._card = card
         lay = QVBoxLayout(card)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(6)
 
-        # 顶栏（原文摘要 + 钉住/关闭）
-        top = QHBoxLayout()
-        top.setSpacing(4)
+        # 顶栏（主题装饰 + 原文摘要 + 钉住/关闭）
+        self._top_lay = QHBoxLayout()
+        self._top_lay.setSpacing(4)
+        self._decor_widget: QWidget | None = None
+
         self._orig_lbl = QLabel("", card)
         self._orig_lbl.setObjectName("origLbl")
         self._orig_lbl.setWordWrap(False)
-        top.addWidget(self._orig_lbl, 1)
+        self._top_lay.addWidget(self._orig_lbl, 1)
 
         self._btn_pin = QPushButton("钉住", card)
         self._btn_pin.setCheckable(True)
         self._btn_pin.clicked.connect(self._toggle_pin)
-        top.addWidget(self._btn_pin)
+        self._top_lay.addWidget(self._btn_pin)
 
         btn_close = QPushButton("✕", card)
         btn_close.setFixedWidth(26)
         btn_close.clicked.connect(self.hide)
-        top.addWidget(btn_close)
-        lay.addLayout(top)
+        self._top_lay.addWidget(btn_close)
+        lay.addLayout(self._top_lay)
 
         # 译文展示区
         self._result_edit = QTextEdit(card)
@@ -185,6 +149,19 @@ class PopupBubble(QWidget):
         lay.addLayout(bottom)
         root.addWidget(card)
         self.setFixedWidth(370)
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        theme = get_theme(self._cfg.theme_id)
+        self._card.setStyleSheet(build_popup_bubble_qss(theme))
+        if self._decor_widget is not None:
+            self._top_lay.removeWidget(self._decor_widget)
+            self._decor_widget.deleteLater()
+            self._decor_widget = None
+        decor = build_bar_decor_widget(theme, self._card)
+        if decor is not None:
+            self._top_lay.insertWidget(0, decor)
+            self._decor_widget = decor
 
     def show_for_text(self, text: str) -> None:
         self._source_text = text.strip()

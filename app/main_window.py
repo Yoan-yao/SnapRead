@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import AppConfig
+from .theme import build_main_window_qss, get_theme
 from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
@@ -88,45 +89,8 @@ class MainWindow(QWidget):
 
         self.setWindowTitle("SnapRead - 翻译与朗读")
         self.resize(520, 440)
-        self.setStyleSheet(
-            """
-            QWidget {
-                background-color: #F8FAFC;
-                color: #0F172A;
-                font-family: "Microsoft YaHei UI";
-                font-size: 13px;
-            }
-            QTextEdit {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 8px;
-                padding: 8px;
-                font-size: 14px;
-            }
-            QTextEdit:focus { border: 1px solid #3B82F6; }
-            QPushButton {
-                background-color: #E2E8F0;
-                color: #0F172A;
-                border: none;
-                border-radius: 6px;
-                padding: 6px 12px;
-            }
-            QPushButton:hover { background-color: #CBD5E1; }
-            QPushButton#primaryBtn {
-                background-color: #2563EB;
-                color: #FFFFFF;
-                font-weight: 600;
-            }
-            QPushButton#primaryBtn:hover { background-color: #1D4ED8; }
-            QComboBox {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                padding: 4px 8px;
-            }
-            """
-        )
         self._build_ui()
+        self.apply_theme()
         self._tts.state_changed.connect(self._on_tts_state)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._do_translate)
@@ -177,7 +141,7 @@ class MainWindow(QWidget):
 
         mid.addStretch(1)
         self._status_lbl = QLabel("", self)
-        self._status_lbl.setStyleSheet("color: #64748B; font-size: 12px;")
+        self._status_lbl.setObjectName("mutedLbl")
         mid.addWidget(self._status_lbl)
         lay.addLayout(mid)
 
@@ -199,9 +163,12 @@ class MainWindow(QWidget):
 
         bottom.addStretch(1)
         tip = QLabel("关闭窗口将最小化到右下角托盘继续待命", self)
-        tip.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        tip.setObjectName("tipLbl")
         bottom.addWidget(tip)
         lay.addLayout(bottom)
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(build_main_window_qss(get_theme(self._cfg.theme_id)))
 
     def _trigger_screenshot(self) -> None:
         self.hide()

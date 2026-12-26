@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
+import sys
 
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image
 from PySide6.QtCore import QObject, QPoint, QRect, QThread, QTimer, Qt, Signal
@@ -80,10 +83,17 @@ class _OcrSpeakWorker(QThread):
 class SnapReadApp(QObject):
     """应用总控。"""
 
-    def __init__(self, qt_app: QApplication, show_main_window: bool = True) -> None:
+    def __init__(
+        self,
+        qt_app: QApplication,
+        show_main_window: bool = True,
+        release_mutex_cb: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__()
         self._app = qt_app
         self._app.setQuitOnLastWindowClosed(False)
+        self._release_mutex_cb = release_mutex_cb
+        self._quitting = False
 
         self._cfg = AppConfig.load()
         self._ocr = OcrEngine()
@@ -219,6 +229,10 @@ class SnapReadApp(QObject):
 
         menu.addSeparator()
 
+        act_restart = QAction("🔄 重启 SnapRead", menu)
+        act_restart.triggered.connect(self.restart_app)
+        menu.addAction(act_restart)
+
         act_quit = QAction("退出 SnapRead", menu)
         act_quit.triggered.connect(self.quit_app)
         menu.addAction(act_quit)
@@ -255,7 +269,7 @@ class SnapReadApp(QObject):
                 pass
             self._overlay = None
 
-        overlay = ScreenshotOverlay()
+        overlay = ScreenshotOverlay(theme_id=self._cfg.theme_id)
         overlay.action_copy.connect(self._on_screenshot_copy)
         overlay.action_save.connect(self._on_screenshot_save)
         overlay.action_inplace_translate.connect(self._on_screenshot_inplace)
@@ -273,7 +287,12 @@ class SnapReadApp(QObject):
         QTimer.singleShot(120, lambda: self._launch_recorder(global_rect, phys_rect))
 
     def _launch_recorder(self, global_rect: QRect, phys_rect: dict) -> None:
-        session = RegionRecorderSession(global_rect, phys_rect, self._cfg.recorder)
+        session = RegionRecorderSession(
+            global_rect,
+            phys_rect,
+            self._cfg.recorder,
+            theme_id=self._cfg.theme_id,
+        )
         session.finished.connect(self._on_record_finished)
         session.failed.connect(lambda err: self._notify("录屏失败", err, open_settings=False))
         self._recorder = session
@@ -285,7 +304,7 @@ class SnapReadApp(QObject):
         if file_path:
             p = Path(file_path)
             if p.exists():
-                popup = RecordDonePopup(p, anchor)
+                popup = RecordDonePopup(p, anchor, theme_id=self._cfg.theme_id)
                 popup.destroyed.connect(lambda _o=None, pop=popup: self._remove_record_popup(pop))
                 self._record_popups.append(popup)
                 popup.show()
@@ -392,12 +411,17 @@ class SnapReadApp(QObject):
         self._bubble.show_for_text(text)
 
     def speak_selection(self) -> None:
-        """划词直接朗读（不弹任何窗口）；如果正在朗读同一段文字或无新选区则直接停止。"""
+        """划词直接朗读（不弹任何窗口）：
+        - 正在朗读时：若未划新词或仍选中同一段，则停止朗读；若划了新词，则切换朗读新词；
+        - 未在朗读时：有选中文字则朗读并记住；无选中文字但有上次朗读记录，则直接重复朗读上次内容。
+        """
         was_speaking = self._tts.is_speaking
         text = capture_selected_text()
         if not text:
             if was_speaking:
                 self._tts.stop()
+            elif self._last_spoken_selection:
+                self._tts.speak(self._last_spoken_selection, self._cfg.tts)
             else:
                 self._notify(
                     "划词朗读",
@@ -433,12 +457,25 @@ class SnapReadApp(QObject):
             translator=self._translator,
             tts_engine=self._tts,
         )
-        dlg.settings_saved.connect(lambda: self._apply_hotkeys_and_refresh_menu(notify_conflicts=False))
+        dlg.settings_saved.connect(self._on_settings_saved)
         self._settings_dlg = dlg
         dlg.exec()
         self._settings_dlg = None
 
-    def quit_app(self) -> None:
+    def _on_settings_saved(self) -> None:
+        self._apply_hotkeys_and_refresh_menu(notify_conflicts=False)
+        self._main_win.apply_theme()
+        self._bubble.apply_theme()
+        for viewer in list(self._inplace_viewers):
+            try:
+                viewer.apply_theme()
+            except Exception:
+                pass
+
+    def _cleanup_resources(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
         if self._recorder is not None:
             try:
                 self._recorder.cancel_recording()
@@ -449,4 +486,41 @@ class SnapReadApp(QObject):
         self._translator.close()
         self._tts.cleanup()
         self._tray.hide()
+        if self._release_mutex_cb is not None:
+            try:
+                self._release_mutex_cb()
+            except Exception:
+                pass
+
+    def restart_app(self) -> None:
+        """释放快捷键与单实例锁后，静默拉起新进程并退出当前实例。"""
+        self._cleanup_resources()
+
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--restart", "--silent"]
+        else:
+            exe = Path(sys.executable)
+            pythonw = exe.with_name("pythonw.exe")
+            launcher = str(pythonw if pythonw.exists() else exe)
+            cmd = [launcher, str(APP_ROOT / "main.py"), "--restart", "--silent"]
+
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(APP_ROOT),
+                creationflags=flags,
+                close_fds=True,
+            )
+            logger.info("已触发 SnapRead 重启: %s", cmd)
+        except Exception:
+            logger.exception("重启 SnapRead 失败")
+        self._app.quit()
+
+    def quit_app(self) -> None:
+        self._cleanup_resources()
         self._app.quit()

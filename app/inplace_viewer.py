@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 from .config import AppConfig
 from .ocr_engine import OcrBlock, OcrEngine
 from .paths import SCREENSHOTS_DIR, ensure_dirs
+from .theme import ThemeSpec, build_bar_decor_widget, build_floating_bar_qss, get_theme
 from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
@@ -317,11 +318,12 @@ class _ImageCanvas(QWidget):
     block_clicked = Signal(int)
     right_clicked = Signal()
 
-    def __init__(self, orig_pm: QPixmap, dpr: float, parent=None) -> None:
+    def __init__(self, orig_pm: QPixmap, dpr: float, theme: ThemeSpec, parent=None) -> None:
         super().__init__(parent)
         self._orig_pm = orig_pm
         self._trans_pm: QPixmap | None = None
         self._dpr = dpr
+        self._theme = theme
         self._show_original = False
         self._blocks: list[OcrBlock] = []
         self._rects_px: list[QRectF] = []
@@ -364,6 +366,10 @@ class _ImageCanvas(QWidget):
     def set_error(self, message: str) -> None:
         self._progress_text = ""
         self._status_text = message
+        self.update()
+
+    def set_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
         self.update()
 
     def set_show_original(self, show_orig: bool) -> None:
@@ -431,10 +437,14 @@ class _ImageCanvas(QWidget):
                 r.width() / self._dpr,
                 r.height() / self._dpr,
             )
-            painter.setPen(QPen(QColor("#3B82F6"), 1.6))
-            painter.setBrush(QColor(59, 130, 246, 30))
+            hl = QColor(self._theme.sel_border)
+            painter.setPen(QPen(hl, 1.6))
+            hl_fill = QColor(hl)
+            hl_fill.setAlpha(32)
+            painter.setBrush(hl_fill)
             painter.drawRoundedRect(lr, 3.0, 3.0)
 
+        pr, pg, pb, pa = self._theme.pill_bg_rgba
         # 加载或报错遮罩提示
         if self._status_text:
             painter.fillRect(self.rect(), QColor(15, 23, 42, 130))
@@ -450,9 +460,9 @@ class _ImageCanvas(QWidget):
                 th,
             )
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(17, 24, 39, 230))
+            painter.setBrush(QColor(pr, pg, pb, pa))
             painter.drawRoundedRect(pill, 8.0, 8.0)
-            painter.setPen(QColor("#F9FAFB"))
+            painter.setPen(QColor(self._theme.pill_text))
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._status_text)
 
         # 轻量 Toast 或流式翻译进度条（不遮挡已译内容）
@@ -465,9 +475,9 @@ class _ImageCanvas(QWidget):
             th = 26
             pill = QRectF((self.width() - tw) / 2, 10, tw, th)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(17, 24, 39, 220))
+            painter.setBrush(QColor(pr, pg, pb, pa))
             painter.drawRoundedRect(pill, 6.0, 6.0)
-            painter.setPen(QColor("#F9FAFB"))
+            painter.setPen(QColor(self._theme.pill_text))
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge_text)
 
 
@@ -477,7 +487,7 @@ class _InPlaceToolbar(QWidget):
     drag_delta = Signal(QPoint)
     close_requested = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, theme: ThemeSpec) -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -487,37 +497,32 @@ class _InPlaceToolbar(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._drag_last: QPoint | None = None
+        self._decor_widget: QWidget | None = None
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
 
         self.bar = QFrame(self)
-        self.bar.setStyleSheet(
-            """
-            QFrame {
-                background-color: #1F2937;
-                border: 1px solid #374151;
-                border-radius: 8px;
-            }
-            QPushButton {
-                background-color: transparent;
-                color: #F3F4F6;
-                border: none;
-                border-radius: 5px;
-                padding: 4px 8px;
-                font-family: "Microsoft YaHei UI";
-                font-size: 12px;
-            }
-            QPushButton:hover { background-color: #374151; }
-            QPushButton:checked { background-color: #2563EB; color: #FFFFFF; }
-            """
-        )
+        self.bar.setObjectName("floatingBar")
         self.bar_lay = QHBoxLayout(self.bar)
         self.bar_lay.setContentsMargins(6, 4, 6, 4)
         self.bar_lay.setSpacing(3)
         root.addWidget(self.bar)
+        self.apply_theme(theme)
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.close_requested.emit)
+
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        self.bar.setStyleSheet(build_floating_bar_qss(theme, ghost_buttons=True, btn_padding="4px 8px"))
+        if self._decor_widget is not None:
+            self.bar_lay.removeWidget(self._decor_widget)
+            self._decor_widget.deleteLater()
+            self._decor_widget = None
+        decor = build_bar_decor_widget(theme, self.bar)
+        if decor is not None:
+            self.bar_lay.insertWidget(0, decor)
+            self._decor_widget = decor
+        self.adjustSize()
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -585,15 +590,17 @@ class InPlaceViewer(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 图片容器（带蓝色细边框表示原位贴图，严格贴合原始截图位置）
+        # 图片容器（带主题色细边框表示原位贴图，严格贴合原始截图位置）
+        theme = get_theme(cfg.theme_id)
         img_frame = QFrame(self)
+        self._img_frame = img_frame
         img_frame.setStyleSheet(
-            "QFrame { background: transparent; border: 2px solid #3B82F6; border-radius: 3px; }"
+            f"QFrame {{ background: transparent; border: 2px solid {theme.sel_border}; border-radius: 3px; }}"
         )
         img_lay = QVBoxLayout(img_frame)
         img_lay.setContentsMargins(0, 0, 0, 0)
 
-        self._canvas = _ImageCanvas(orig_pm, dpr=dpr, parent=img_frame)
+        self._canvas = _ImageCanvas(orig_pm, dpr=dpr, theme=theme, parent=img_frame)
         self._canvas.block_clicked.connect(self._on_block_clicked)
         self._canvas.right_clicked.connect(self.close)
         img_lay.addWidget(self._canvas)
@@ -607,7 +614,7 @@ class InPlaceViewer(QWidget):
         self.move(screen_rect.x() - 2, screen_rect.y() - 2)
 
         # 独立悬浮控制条（仅工具条自身做边界防超屏，绝不拖拽图片位置）
-        self._toolbar = _InPlaceToolbar()
+        self._toolbar = _InPlaceToolbar(theme)
         self._toolbar.drag_delta.connect(self._move_both_by)
         self._toolbar.close_requested.connect(self.close)
 
@@ -661,6 +668,16 @@ class InPlaceViewer(QWidget):
         self._worker.finished_ok.connect(self._on_worker_done)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
+
+    def apply_theme(self) -> None:
+        theme = get_theme(self._cfg.theme_id)
+        self._img_frame.setStyleSheet(
+            f"QFrame {{ background: transparent; border: 2px solid {theme.sel_border}; border-radius: 3px; }}"
+        )
+        self._canvas.set_theme(theme)
+        if self._toolbar is not None:
+            self._toolbar.apply_theme(theme)
+            self._position_toolbar()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

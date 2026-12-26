@@ -6,6 +6,7 @@ import ctypes
 import logging
 import os
 import sys
+import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -16,15 +17,36 @@ from app.tray_app import SnapReadApp
 ERROR_ALREADY_EXISTS = 183
 
 
-def _acquire_single_instance() -> int | None:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = kernel32.CreateMutexW(None, False, "Local\\SnapRead_SingleInstance_Mutex_v1")
-    if not handle:
-        return None
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
-        return None
-    return int(handle)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+_kernel32.CreateMutexW.restype = ctypes.c_void_p
+_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+_kernel32.CloseHandle.restype = ctypes.c_bool
+
+
+def _acquire_single_instance(wait_seconds: float = 0.0) -> int | None:
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        ctypes.set_last_error(0)
+        handle = _kernel32.CreateMutexW(None, False, "Local\\SnapRead_SingleInstance_Mutex_v1")
+        if not handle:
+            return None
+        if ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
+            return int(handle)
+        _kernel32.CloseHandle(handle)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.08)
+
+
+def _release_single_instance(handle_ref: list[int | None]) -> None:
+    h = handle_ref[0]
+    if h:
+        handle_ref[0] = None
+        try:
+            _kernel32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            pass
 
 
 def _setup_logging() -> None:
@@ -46,7 +68,9 @@ def main() -> int:
     )
 
     _setup_logging()
-    mutex = _acquire_single_instance()
+    args_low = {arg.lower() for arg in sys.argv[1:]}
+    is_restart = "--restart" in args_low
+    mutex = _acquire_single_instance(wait_seconds=4.0 if is_restart else 0.0)
     app = QApplication(sys.argv)
     app.setApplicationName("SnapRead")
 
@@ -58,10 +82,18 @@ def main() -> int:
         )
         return 0
 
-    silent_start = any(arg.lower() in ("--autostart", "--silent") for arg in sys.argv[1:])
-    controller = SnapReadApp(app, show_main_window=not silent_start)
+    mutex_ref: list[int | None] = [mutex]
+    silent_start = bool(args_low & {"--autostart", "--silent", "--restart"})
+    controller = SnapReadApp(
+        app,
+        show_main_window=not silent_start,
+        release_mutex_cb=lambda: _release_single_instance(mutex_ref),
+    )
     app.aboutToQuit.connect(controller.quit_app)
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        _release_single_instance(mutex_ref)
 
 
 if __name__ == "__main__":

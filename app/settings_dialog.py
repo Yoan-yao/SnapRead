@@ -10,20 +10,34 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from .audio_recorder import list_capture_devices, test_mic_level
 from .autostart import is_autostart_enabled, set_autostart_enabled
 from .config import AppConfig, DEFAULT_CONFIG, HOTKEY_LABELS
 from .hotkeys import HotkeyManager, HotkeyStatus, qt_event_to_hotkey_str
 from .paths import RECORDINGS_DIR, SCREENSHOTS_DIR
+from .screen_recorder import find_ffmpeg
+from .theme import (
+    THEMES,
+    THEME_ORDER,
+    ThemeSpec,
+    build_bar_decor_widget,
+    build_floating_bar_qss,
+    build_popup_bubble_qss,
+    build_settings_dialog_qss,
+    get_theme,
+)
 from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
@@ -155,6 +169,26 @@ class _TestTranslateThread(QThread):
             self.result.emit(False, f"测试失败：{exc}")
 
 
+class _TestMicThread(QThread):
+    result = Signal(bool, str)
+
+    def __init__(self, device_id: str, mic_gain: float) -> None:
+        super().__init__()
+        self._device_id = device_id
+        self._mic_gain = mic_gain
+
+    def run(self) -> None:
+        try:
+            ok, _raw_db, _boosted_db, msg = test_mic_level(
+                device_id=self._device_id,
+                mic_gain=self._mic_gain,
+                duration_sec=1.8,
+            )
+            self.result.emit(ok, msg)
+        except Exception as exc:
+            self.result.emit(False, f"测麦异常：{exc}")
+
+
 class SettingsDialog(QDialog):
     settings_saved = Signal()
 
@@ -172,61 +206,18 @@ class SettingsDialog(QDialog):
         self._translator = translator
         self._tts = tts_engine
         self._test_thread: _TestTranslateThread | None = None
+        self._mic_test_thread: _TestMicThread | None = None
+        self._selected_theme_id: str = cfg.theme_id
+        self._theme_cards: dict[str, QFrame] = {}
 
         self.setWindowTitle("SnapRead 设置与快捷键")
-        self.resize(640, 560)
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #F8FAFC;
-                color: #0F172A;
-                font-family: "Microsoft YaHei UI";
-                font-size: 13px;
-            }
-            QTabWidget::pane {
-                border: 1px solid #CBD5E1;
-                border-radius: 8px;
-                background: #FFFFFF;
-            }
-            QTabBar::tab {
-                background: #E2E8F0;
-                padding: 7px 16px;
-                margin-right: 4px;
-                border-top-left-radius: 6px;
-                border-top-right-radius: 6px;
-            }
-            QTabBar::tab:selected {
-                background: #FFFFFF;
-                font-weight: 600;
-                color: #2563EB;
-            }
-            QPushButton {
-                background-color: #E2E8F0;
-                border: none;
-                border-radius: 6px;
-                padding: 6px 12px;
-            }
-            QPushButton:hover { background-color: #CBD5E1; }
-            QPushButton#saveBtn {
-                background-color: #2563EB;
-                color: #FFFFFF;
-                font-weight: 600;
-                padding: 7px 20px;
-            }
-            QPushButton#saveBtn:hover { background-color: #1D4ED8; }
-            QLineEdit, QComboBox {
-                background: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                padding: 5px 8px;
-            }
-            """
-        )
+        self.resize(670, 625)
 
         self._hk_edits: dict[str, HotkeyRecorderEdit] = {}
         self._hk_badges: dict[str, QLabel] = {}
 
         self._build_ui()
+        self._apply_dialog_theme(self._selected_theme_id)
         self._validate_all_hotkeys()
 
     def _build_ui(self) -> None:
@@ -239,6 +230,7 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(self._build_translator_tab(), "翻译引擎")
         self._tabs.addTab(self._build_tts_ocr_tab(), "OCR 与朗读")
         self._tabs.addTab(self._build_record_general_tab(), "截图 · 录屏 · 自启")
+        self._tabs.addTab(self._build_theme_tab(), "🎨 外观主题")
         root.addWidget(self._tabs, 1)
 
         bottom = QHBoxLayout()
@@ -255,6 +247,7 @@ class SettingsDialog(QDialog):
 
     def _build_hotkey_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("tabPage")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
@@ -293,6 +286,17 @@ class SettingsDialog(QDialog):
 
             lay.addLayout(row)
 
+            if action == "selection_tts":
+                tts_hint = QLabel(
+                    "提示：朗读完后无需重新划词，直接再按一次该快捷键即可重读上次内容。",
+                    page,
+                )
+                tts_hint.setStyleSheet(
+                    "color: #64748B; font-size: 11px; padding-left: 168px;"
+                )
+                tts_hint.setWordWrap(True)
+                lay.addWidget(tts_hint)
+
         lay.addStretch(1)
 
         foot = QHBoxLayout()
@@ -310,6 +314,7 @@ class SettingsDialog(QDialog):
 
     def _build_translator_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("tabPage")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
@@ -420,6 +425,7 @@ class SettingsDialog(QDialog):
 
     def _build_tts_ocr_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("tabPage")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
@@ -495,10 +501,16 @@ class SettingsDialog(QDialog):
         return page
 
     def _build_record_general_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+
         page = QWidget()
+        page.setObjectName("tabPage")
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(14)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
 
         # 开机自启区块
         self._chk_autostart = QCheckBox("开机自动启动 SnapRead（静默驻留右下角托盘）", page)
@@ -584,7 +596,87 @@ class SettingsDialog(QDialog):
             self._rec_fmt.addItem(label, val)
             if val == cur_fmt:
                 self._rec_fmt.setCurrentIndex(idx)
+        self._rec_fmt.currentIndexChanged.connect(self._toggle_rec_audio_fields)
         form.addRow("输出格式：", self._rec_fmt)
+
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(12)
+        self._chk_sys_audio = QCheckBox("系统声音（内录）", page)
+        self._chk_sys_audio.setChecked(bool(rec_cfg.get("record_system_audio", True)))
+        self._chk_sys_audio.toggled.connect(self._toggle_rec_audio_fields)
+        audio_row.addWidget(self._chk_sys_audio)
+
+        self._chk_mic_audio = QCheckBox("麦克风（人声）", page)
+        self._chk_mic_audio.setChecked(bool(rec_cfg.get("record_mic_audio", False)))
+        self._chk_mic_audio.toggled.connect(self._toggle_rec_audio_fields)
+        audio_row.addWidget(self._chk_mic_audio)
+
+        self._chk_duck_sys = QCheckBox("说话时自动压低系统音", page)
+        self._chk_duck_sys.setChecked(bool(rec_cfg.get("duck_system_audio", True)))
+        self._chk_duck_sys.setToolTip("同时录系统声音与麦克风时，开口说话自动平滑降低背景音，避免人声被盖住")
+        audio_row.addWidget(self._chk_duck_sys)
+        audio_row.addStretch(1)
+        form.addRow("录制声音：", audio_row)
+
+        mic_dev_row = QHBoxLayout()
+        mic_dev_row.setSpacing(6)
+        self._mic_dev_combo = QComboBox(page)
+        cap_devs = list_capture_devices()
+        default_name = next((name for _did, name, is_def in cap_devs if is_def), "系统默认")
+        self._mic_dev_combo.addItem(f"跟随系统默认（{default_name}）", "")
+        cur_mic_id = str(rec_cfg.get("mic_device_id", "") or "").strip()
+        for did, name, is_def in cap_devs:
+            label = f"{name}（默认）" if is_def else name
+            self._mic_dev_combo.addItem(label, did)
+            if did == cur_mic_id:
+                self._mic_dev_combo.setCurrentIndex(self._mic_dev_combo.count() - 1)
+        mic_dev_row.addWidget(self._mic_dev_combo, 1)
+
+        self._btn_test_mic = QPushButton("🎙 测麦", page)
+        self._btn_test_mic.setToolTip("点击后正常说话约 2 秒，实时检测麦克风电平是否足够清晰")
+        self._btn_test_mic.clicked.connect(self._run_mic_test)
+        mic_dev_row.addWidget(self._btn_test_mic)
+        form.addRow("麦克风设备：", mic_dev_row)
+
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(8)
+        vol_row.addWidget(QLabel("系统音量：", page))
+        self._sys_vol_combo = QComboBox(page)
+        sys_vol_opts = [
+            (1.0, "100%（原声）"),
+            (0.8, "80%（推荐兼顾人声）"),
+            (0.6, "60%（柔和背景音）"),
+            (0.4, "40%（低背景音）"),
+            (0.25, "25%（极低背景音）"),
+        ]
+        cur_svol = float(rec_cfg.get("system_volume", 1.0))
+        best_sv_idx = min(range(len(sys_vol_opts)), key=lambda i: abs(sys_vol_opts[i][0] - cur_svol))
+        for val, label in sys_vol_opts:
+            self._sys_vol_combo.addItem(label, val)
+        self._sys_vol_combo.setCurrentIndex(best_sv_idx)
+        vol_row.addWidget(self._sys_vol_combo, 1)
+
+        vol_row.addWidget(QLabel("麦克风增益：", page))
+        self._mic_gain_combo = QComboBox(page)
+        mic_gain_opts = [
+            (1.0, "原声 (0 dB)"),
+            (2.0, "适中 (+6 dB)"),
+            (3.2, "清晰 (+10 dB，推荐)"),
+            (5.0, "强力 (+14 dB)"),
+            (8.0, "超强 (+18 dB)"),
+        ]
+        cur_mgain = float(rec_cfg.get("mic_gain", 3.2))
+        best_mg_idx = min(range(len(mic_gain_opts)), key=lambda i: abs(mic_gain_opts[i][0] - cur_mgain))
+        for val, label in mic_gain_opts:
+            self._mic_gain_combo.addItem(label, val)
+        self._mic_gain_combo.setCurrentIndex(best_mg_idx)
+        vol_row.addWidget(self._mic_gain_combo, 1)
+        form.addRow("音量平衡：", vol_row)
+
+        self._rec_audio_tip = QLabel("", page)
+        self._rec_audio_tip.setWordWrap(True)
+        self._rec_audio_tip.setStyleSheet("color: #64748B; font-size: 11px;")
+        form.addRow("", self._rec_audio_tip)
 
         self._rec_fps = QComboBox(page)
         fps_opts = [(15, "15 FPS（省体积）"), (24, "24 FPS（流畅推荐）"), (30, "30 FPS（高流畅）")]
@@ -624,7 +716,249 @@ class SettingsDialog(QDialog):
         form.addRow("保存目录：", dir_row)
         lay.addLayout(form)
         lay.addStretch(1)
+        self._toggle_rec_audio_fields()
+        scroll.setWidget(page)
+        return scroll
+
+    def _build_theme_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("tabPage")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
+
+        tip = QLabel(
+            "选择一套喜欢的皮肤，悬浮工具条、划词气泡、原位翻译贴图、翻译小窗与设置窗口将同步切换，保存后即时生效。",
+            page,
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #64748B; font-size: 12px;")
+        lay.addWidget(tip)
+
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        for idx, tid in enumerate(THEME_ORDER):
+            spec = THEMES[tid]
+            card = self._create_theme_card(spec, page)
+            self._theme_cards[tid] = card
+            grid.addWidget(card, idx // 2, idx % 2)
+        lay.addLayout(grid)
+
+        preview_title = QLabel("实时样式预览（点击上方主题卡片即时切换）", page)
+        preview_title.setStyleSheet("font-weight: 600; font-size: 12px;")
+        lay.addWidget(preview_title)
+
+        self._preview_stage = QFrame(page)
+        self._preview_stage.setObjectName("previewStage")
+        stage_lay = QVBoxLayout(self._preview_stage)
+        stage_lay.setContentsMargins(14, 14, 14, 14)
+        stage_lay.setSpacing(12)
+
+        # 预览 1：悬浮工具条
+        bar_wrap = QHBoxLayout()
+        bar_wrap.addStretch(1)
+        self._preview_bar = QFrame(self._preview_stage)
+        self._preview_bar.setObjectName("floatingBar")
+        self._preview_bar_lay = QHBoxLayout(self._preview_bar)
+        self._preview_bar_lay.setContentsMargins(8, 5, 8, 5)
+        self._preview_bar_lay.setSpacing(5)
+        bar_wrap.addWidget(self._preview_bar)
+        bar_wrap.addStretch(1)
+        stage_lay.addLayout(bar_wrap)
+
+        # 预览 2：划词翻译气泡
+        bub_wrap = QHBoxLayout()
+        bub_wrap.addStretch(1)
+        self._preview_bubble = QFrame(self._preview_stage)
+        self._preview_bubble.setObjectName("card")
+        self._preview_bubble.setFixedWidth(340)
+        bub_lay = QVBoxLayout(self._preview_bubble)
+        bub_lay.setContentsMargins(10, 8, 10, 8)
+        bub_lay.setSpacing(6)
+
+        bub_top = QHBoxLayout()
+        orig = QLabel("SnapRead · Screen Translate", self._preview_bubble)
+        orig.setObjectName("origLbl")
+        bub_top.addWidget(orig, 1)
+        pin_btn = QPushButton("钉住", self._preview_bubble)
+        pin_btn.setCheckable(True)
+        pin_btn.setChecked(True)
+        bub_top.addWidget(pin_btn)
+        bub_lay.addLayout(bub_top)
+
+        bub_body = QFrame(self._preview_bubble)
+        bub_body.setObjectName("previewBubBody")
+        bb_lay = QVBoxLayout(bub_body)
+        bb_lay.setContentsMargins(8, 6, 8, 6)
+        self._preview_bub_text = QLabel("轻盈顺手的桌面截图、翻译与录屏小工具。", bub_body)
+        bb_lay.addWidget(self._preview_bub_text)
+        bub_lay.addWidget(bub_body)
+
+        bub_bot = QHBoxLayout()
+        bub_bot.addWidget(QPushButton("🔊 读译文", self._preview_bubble))
+        bub_bot.addWidget(QPushButton("复制译文", self._preview_bubble))
+        bub_bot.addStretch(1)
+        eng = QLabel("预览样式", self._preview_bubble)
+        eng.setObjectName("engineLbl")
+        bub_bot.addWidget(eng)
+        bub_lay.addLayout(bub_bot)
+
+        bub_wrap.addWidget(self._preview_bubble)
+        bub_wrap.addStretch(1)
+        stage_lay.addLayout(bub_wrap)
+
+        lay.addWidget(self._preview_stage)
+        lay.addStretch(1)
         return page
+
+    def _create_theme_card(self, spec: ThemeSpec, parent: QWidget) -> QFrame:
+        card = QFrame(parent)
+        card.setCursor(Qt.CursorShape.PointingHandCursor)
+        card.setObjectName(f"themeCard_{spec.id}")
+        card.mousePressEvent = lambda _e, tid=spec.id: self._select_theme(tid)
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        title = QLabel(f"{spec.badge}  {spec.name}", card)
+        title.setStyleSheet("font-weight: 600; font-size: 13px; background: transparent;")
+        top.addWidget(title)
+        top.addStretch(1)
+
+        # 三色预览色块
+        for color in spec.swatches:
+            sw = QLabel("", card)
+            sw.setFixedSize(16, 16)
+            sw.setStyleSheet(
+                f"background-color: {color}; border: 1px solid rgba(100,116,139,120); border-radius: 8px;"
+            )
+            top.addWidget(sw)
+        lay.addLayout(top)
+
+        desc = QLabel(spec.subtitle, card)
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
+        lay.addWidget(desc)
+        return card
+
+    def _select_theme(self, theme_id: str) -> None:
+        self._selected_theme_id = theme_id
+        self._apply_dialog_theme(theme_id)
+
+    def _apply_dialog_theme(self, theme_id: str) -> None:
+        theme = get_theme(theme_id)
+        self.setStyleSheet(build_settings_dialog_qss(theme))
+
+        # 刷新四张主题卡片选中高亮
+        for tid, card in self._theme_cards.items():
+            selected = tid == theme.id
+            border_color = theme.win_primary_bg if selected else theme.win_border
+            border_w = "2px" if selected else "1px"
+            bg = theme.win_input_bg if selected else theme.win_surface
+            card.setStyleSheet(
+                f"QFrame#themeCard_{tid} {{ "
+                f"background-color: {bg}; "
+                f"border: {border_w} solid {border_color}; "
+                f"border-radius: {theme.win_radius}px; }}"
+            )
+
+        # 刷新预览区底板
+        self._preview_stage.setStyleSheet(
+            f"QFrame#previewStage {{ "
+            f"background-color: {theme.win_bg}; "
+            f"border: 1px dashed {theme.win_border}; "
+            f"border-radius: {theme.win_radius}px; }}"
+        )
+
+        # 重建预览悬浮条内容（含 macOS 三色点或圣诞小树）
+        while self._preview_bar_lay.count():
+            item = self._preview_bar_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        decor = build_bar_decor_widget(theme, self._preview_bar)
+        if decor is not None:
+            self._preview_bar_lay.addWidget(decor)
+
+        for text, obj_name in (
+            ("□ 矩形", ""),
+            ("↗ 箭头", ""),
+            ("译 原位翻译", "btnTranslate"),
+            ("⏺ 录屏", "btnRecord"),
+            ("✓ 复制", "btnCopy"),
+        ):
+            btn = QPushButton(text, self._preview_bar)
+            if obj_name:
+                btn.setObjectName(obj_name)
+            self._preview_bar_lay.addWidget(btn)
+
+        self._preview_bar.setStyleSheet(build_floating_bar_qss(theme, ghost_buttons=True, btn_padding="4px 8px"))
+
+        # 刷新预览气泡
+        self._preview_bubble.setStyleSheet(
+            build_popup_bubble_qss(theme)
+            + f"""
+            QFrame#previewBubBody {{
+                background-color: {theme.bubble_edit_bg};
+                border: 1px solid {theme.bubble_edit_border};
+                border-radius: {max(6, theme.bubble_radius - 4)}px;
+            }}
+            """
+        )
+        self._preview_bub_text.setStyleSheet(
+            f"color: {theme.bubble_edit_text}; background: transparent; font-size: 12px;"
+        )
+
+    def _toggle_rec_audio_fields(self) -> None:
+        is_mp4 = self._rec_fmt.currentData() == "mp4"
+        sys_on = is_mp4 and self._chk_sys_audio.isChecked()
+        mic_on = is_mp4 and self._chk_mic_audio.isChecked()
+        self._chk_sys_audio.setEnabled(is_mp4)
+        self._chk_mic_audio.setEnabled(is_mp4)
+        self._chk_duck_sys.setEnabled(sys_on and mic_on)
+        self._mic_dev_combo.setEnabled(mic_on)
+        self._btn_test_mic.setEnabled(mic_on)
+        self._sys_vol_combo.setEnabled(sys_on)
+        self._mic_gain_combo.setEnabled(mic_on)
+
+        if not is_mp4:
+            self._rec_audio_tip.setText("GIF 动图不支持音轨，切换为 MP4 即可录制系统声音与麦克风。")
+            self._rec_audio_tip.setStyleSheet("color: #64748B; font-size: 11px;")
+        elif find_ffmpeg():
+            self._rec_audio_tip.setText(
+                "已就绪：已内置人声居中+防爆音压缩；若觉得人声偏小可调高「麦克风增益」或点「🎙 测麦」检查。"
+            )
+            self._rec_audio_tip.setStyleSheet("color: #15803D; font-size: 11px;")
+        else:
+            self._rec_audio_tip.setText("提示：未检测到 ffmpeg，当前仅录画面；安装 ffmpeg 到 PATH 或目录即可录声音。")
+            self._rec_audio_tip.setStyleSheet("color: #C2410C; font-size: 11px;")
+
+    def _run_mic_test(self) -> None:
+        if self._mic_test_thread is not None and self._mic_test_thread.isRunning():
+            return
+        self._btn_test_mic.setEnabled(False)
+        self._btn_test_mic.setText("测麦中...")
+        self._rec_audio_tip.setText("请对着麦克风正常说一句话（约 2 秒）...")
+        self._rec_audio_tip.setStyleSheet("color: #2563EB; font-size: 11px;")
+
+        dev_id = str(self._mic_dev_combo.currentData() or "")
+        gain = float(self._mic_gain_combo.currentData() or 3.2)
+        self._mic_test_thread = _TestMicThread(dev_id, gain)
+        self._mic_test_thread.result.connect(self._on_mic_test_done)
+        self._mic_test_thread.start()
+
+    def _on_mic_test_done(self, ok: bool, msg: str) -> None:
+        self._btn_test_mic.setText("🎙 测麦")
+        self._btn_test_mic.setEnabled(self._rec_fmt.currentData() == "mp4" and self._chk_mic_audio.isChecked())
+        self._rec_audio_tip.setText(msg)
+        if not ok or "很低" in msg or "偏小" in msg:
+            self._rec_audio_tip.setStyleSheet("color: #C2410C; font-size: 11px;")
+        else:
+            self._rec_audio_tip.setStyleSheet("color: #15803D; font-size: 11px;")
 
     def _choose_rec_dir(self) -> None:
         start_dir = self._rec_dir.text().strip() or str(RECORDINGS_DIR)
@@ -768,12 +1102,21 @@ class SettingsDialog(QDialog):
             "fps": int(self._rec_fps.currentData()),
             "gif_fps": int(self._rec_gif_fps.currentData()),
             "draw_cursor": self._chk_cursor.isChecked(),
+            "record_system_audio": self._chk_sys_audio.isChecked(),
+            "record_mic_audio": self._chk_mic_audio.isChecked(),
+            "mic_device_id": str(self._mic_dev_combo.currentData() or ""),
+            "system_volume": float(self._sys_vol_combo.currentData() or 1.0),
+            "mic_gain": float(self._mic_gain_combo.currentData() or 3.2),
+            "duck_system_audio": self._chk_duck_sys.isChecked(),
             "save_dir": self._rec_dir.text().strip(),
         }
         self._cfg.data["screenshot"] = {
             "save_mode": self._shot_mode.currentData(),
             "also_save_on_copy": self._chk_also_save.isChecked(),
             "save_dir": self._shot_dir.text().strip(),
+        }
+        self._cfg.data["ui"] = {
+            "theme": self._selected_theme_id,
         }
         self._cfg.save()
 
