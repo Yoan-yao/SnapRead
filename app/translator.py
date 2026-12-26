@@ -221,6 +221,7 @@ class TranslatorEngine:
         target: str,
         cfg: dict[str, Any],
         inplace: bool,
+        detailed: bool = False,
     ) -> str:
         provider = (cfg.get("provider") or "auto").lower()
         if provider == "openai":
@@ -231,10 +232,10 @@ class TranslatorEngine:
             base_url = ""
             model = ""
             explain = False
-        raw = json.dumps(
-            [provider, base_url, model, target, explain, bool(inplace), text.strip()],
-            ensure_ascii=False,
-        )
+        parts: list[Any] = [provider, base_url, model, target, explain, bool(inplace), text.strip()]
+        if provider == "openai" and detailed and not inplace:
+            parts.append("detailed_v2")
+        raw = json.dumps(parts, ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def _translate_bing_batch(self, texts: list[str], target: str) -> list[str]:
@@ -298,34 +299,78 @@ class TranslatorEngine:
         return results
 
     def _build_openai_system_prompt(
-        self, target: str, batch: bool, explain_terms: bool
+        self,
+        target: str,
+        batch: bool,
+        explain_terms: bool,
+        inplace: bool = False,
+        detailed: bool = False,
     ) -> str:
         lang_name = LANG_NAMES.get(target, target)
-        if target == "zh-Hans" and explain_terms:
+
+        # 1. 原位截图翻译（无论批量还是单块，一律保持精炼单行，绝不撑破原图排版）
+        if inplace or batch:
+            if target == "zh-Hans" and explain_terms:
+                if batch:
+                    return (
+                        "你是精准的屏幕界面与图文翻译助手。输入是多行带编号文本，每行格式为「编号|||原文」。\n"
+                        "请将每一行翻译为自然、精炼的简体中文，用于直接原位覆盖回原截图。\n"
+                        "严格要求：\n"
+                        "1. 按输入顺序逐行输出，每行必须严格使用「编号|||译文」格式（例如：0|||设置），不要输出代码块、空行或任何多余说明。\n"
+                        "2. 译文内部不要换行；结合全部行的上下文统一译法，常见公司名、人名、界面词尽量译为自然中文。\n"
+                        "3. 若某项是孤立的晦涩缩写或文件格式（如 ONNX、WHL、DLL），可附带 8 字以内的简短括号注释；保持整体简短，避免撑破原图排版。"
+                    )
+                return (
+                    "你是精准的屏幕界面与图文翻译助手。请将用户输入翻译为自然、精炼的简体中文，用于直接原位覆盖回原截图。\n"
+                    "严格要求：\n"
+                    "1. 只输出一行简洁译文，不要换行，不要词典展开、例句或多余说明，避免撑破原图排版。\n"
+                    "2. 仅当输入是孤立的晦涩缩写或文件格式（如 ONNX、WHL、DLL）时，才可附带 8 字以内的简短括号注释。"
+                )
             if batch:
                 return (
-                    "你是精准的屏幕界面与图文翻译助手。输入是多行带编号文本，每行格式为「编号|||原文」。\n"
-                    "请将每一行翻译为自然、精炼的简体中文，用于直接原位覆盖回原截图。\n"
-                    "严格要求：\n"
-                    "1. 按输入顺序逐行输出，每行必须严格使用「编号|||译文」格式（例如：0|||设置），不要输出代码块、空行或任何多余说明。\n"
-                    "2. 译文内部不要换行；结合全部行的上下文统一译法，常见公司名、人名、界面词尽量译为自然中文。\n"
-                    "3. 若某项是孤立的晦涩缩写或文件格式（如 ONNX、WHL、DLL），可附带 8 字以内的简短括号注释；保持整体简短，避免撑破原图排版。"
+                    f"You are a concise, accurate translator. The input consists of numbered lines in the format `index|||text`. "
+                    f"Translate each line into {lang_name}. "
+                    "Output ONLY one line per item in the exact format `index|||translation` in the same order. "
+                    "Do not add markdown fences, blank lines, or explanations, and do not put newlines inside a translation."
                 )
+            return (
+                f"You are a concise, accurate translator for in-place screenshot overlay. Translate the user text into {lang_name}. "
+                "Output ONLY a single short line without explanations, quotes, newlines, or markdown wrappers."
+            )
+
+        # 2. 划词翻译小窗 / 主窗口：词典 + 专业术语详细模式（无例句、反幻觉）
+        if detailed and explain_terms:
+            if target == "zh-Hans":
+                return (
+                    "你是严谨、精炼的双语词典与专业术语翻译助手，结果展示在桌面划词小窗中。\n"
+                    "硬性规则：\n"
+                    "- 只输出纯文本（严禁使用 **、##、``` 等 Markdown 符号），不要寒暄，不要输出例句。\n"
+                    "- 严禁胡编乱造或为了凑条数而硬编释义！遇到不确定的新产品名、模型/软件版本号（如 xxx-flash），请如实说明可能是专有名词或型号并仅对确知部分作字面解释，绝不强行编造无关领域含义。\n\n"
+                    "请按输入类型简洁输出：\n"
+                    "1. 单个词、缩写、短语或专有名词（约 1~5 个词）：\n"
+                    "   第 1 行：核心中文译义（英文词附简洁词性，如：n. 法典；古抄本）。\n"
+                    "   若有真实存在的专业领域含义（如 AI/编程/计算机、音视频、工程、金融、医学、知名软件或品牌名），换行写出「【专业/多义】」，每条用「· 领域：简明释义」列出 1~3 条确有把握的含义；若只有一个常规意思则无需硬写此栏。\n"
+                    "2. 完整句子或段落：\n"
+                    "   直接给出自然流畅的简体中文译文。仅当文中包含专业术语、技术缩写或易误解词时，空一行补充「【术语注解】」（最多 3~4 条「· 术语：一句话解释」）；普通句子只给译文。"
+                )
+            return (
+                f"You are an accurate, concise bilingual dictionary and terminology translator for a desktop popup window.\n"
+                f"Strict rules: plain text only (no Markdown like **, ##, or code fences), no preamble, NO example sentences, and NEVER fabricate or guess meanings for unfamiliar proper nouns or version strings.\n"
+                f"- Single word, abbreviation, or short term (1-5 words):\n"
+                f"  Line 1: core {lang_name} translation(s) (with part of speech if helpful).\n"
+                f"  If genuine domain-specific meanings exist (e.g. AI/computing, engineering, finance, well-known software/brands), add [Domain & Usage] with 1-3 verified bullets. Do not pad or invent meanings.\n"
+                f"- Full sentence or paragraph:\n"
+                f"  Give a natural, idiomatic {lang_name} translation. Only if it contains technical jargon or idioms, add a blank line and up to 3 brief [Key Terms] bullets."
+            )
+
+        # 3. 常规简洁翻译（关闭术语解释或测试连接时）
+        if target == "zh-Hans" and explain_terms:
             return (
                 "你是专业、自然且贴心的翻译助手。请将用户输入翻译为自然流畅的简体中文。\n"
                 "要求：\n"
                 "1. 正常句子直接给出地道、易读的简体中文译文。\n"
-                "2. 如果输入本身是（或包含）人名、公司/品牌名、软件名、文件格式/后缀（如 JSON、ONNX、PDF、WHL）、技术缩写或晦涩专业术语，优先使用通行中文译名，并用括号附上一句简明易懂的中文说明（例如：ONNX（开放神经网络交换格式，一种通用 AI 模型文件格式）、英伟达（NVIDIA，美国 GPU 与 AI 芯片公司））。\n"
-                "3. 不要把一模一样的英文原样返回而不做任何中文解释。\n"
-                "4. 直接输出结果，不要添加“译文：”等前缀或多余寒暄。"
-            )
-
-        if batch:
-            return (
-                f"You are a concise, accurate translator. The input consists of numbered lines in the format `index|||text`. "
-                f"Translate each line into {lang_name}. "
-                "Output ONLY one line per item in the exact format `index|||translation` in the same order. "
-                "Do not add markdown fences, blank lines, or explanations, and do not put newlines inside a translation."
+                "2. 如果输入包含人名、公司/品牌名、软件名、文件格式或技术缩写，优先使用通行中文译名并附简短括号说明。\n"
+                "3. 直接输出结果，不要添加“译文：”等前缀或多余寒暄。"
             )
         return (
             f"You are a concise, accurate translator. Translate the user text into {lang_name}. "
@@ -500,9 +545,17 @@ class TranslatorEngine:
         cfg: dict[str, Any],
         on_delta: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        inplace: bool = False,
+        detailed: bool = False,
     ) -> str:
         endpoint, headers, model, explain_terms, disable_thinking = self._openai_endpoint_and_headers(cfg)
-        sys_prompt = self._build_openai_system_prompt(target, batch=False, explain_terms=explain_terms)
+        sys_prompt = self._build_openai_system_prompt(
+            target,
+            batch=False,
+            explain_terms=explain_terms,
+            inplace=inplace,
+            detailed=detailed,
+        )
         payload: dict[str, Any] = {
             "model": model,
             "temperature": 0.2,
@@ -536,6 +589,7 @@ class TranslatorEngine:
         cfg: dict[str, Any],
         on_item: Callable[[int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        inplace: bool = True,
     ) -> list[str]:
         """单请求流式翻译多个截图块：每收到完整一行 `idx|||译文` 立即回调，漏块再低并发(<=2)补翻。"""
         n = len(texts)
@@ -543,14 +597,26 @@ class TranslatorEngine:
             return []
         if n == 1:
             res = self._translate_openai_single_stream(
-                texts[0], target, cfg, on_delta=None, cancel_event=cancel_event
+                texts[0],
+                target,
+                cfg,
+                on_delta=None,
+                cancel_event=cancel_event,
+                inplace=inplace,
+                detailed=False,
             )
             if on_item is not None and res:
                 on_item(0, res)
             return [res]
 
         endpoint, headers, model, explain_terms, disable_thinking = self._openai_endpoint_and_headers(cfg)
-        sys_prompt = self._build_openai_system_prompt(target, batch=True, explain_terms=explain_terms)
+        sys_prompt = self._build_openai_system_prompt(
+            target,
+            batch=True,
+            explain_terms=explain_terms,
+            inplace=inplace,
+            detailed=False,
+        )
 
         numbered_lines = [
             f"{i}|||{re.sub(r'[\r\n]+', ' ', t).strip()}" for i, t in enumerate(texts)
@@ -612,7 +678,13 @@ class TranslatorEngine:
                 if cancel_event is not None and cancel_event.is_set():
                     return idx, ""
                 tr = self._translate_openai_single_stream(
-                    texts[idx], target, cfg, on_delta=None, cancel_event=cancel_event
+                    texts[idx],
+                    target,
+                    cfg,
+                    on_delta=None,
+                    cancel_event=cancel_event,
+                    inplace=inplace,
+                    detailed=False,
                 )
                 return idx, tr
 
@@ -656,6 +728,7 @@ class TranslatorEngine:
         target_override: str | None = None,
         on_delta: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        detailed: bool = False,
     ) -> tuple[str, str]:
         """单条文本流式翻译（带本地缓存），返回 (完整译文, 实际引擎名)。"""
         clean = (text or "").strip()
@@ -666,7 +739,7 @@ class TranslatorEngine:
         target = resolve_target_lang(clean, configured_target)
         provider = (cfg.get("provider") or "auto").lower()
 
-        cache_key = self._make_cache_key(clean, target, cfg, inplace=False)
+        cache_key = self._make_cache_key(clean, target, cfg, inplace=False, detailed=detailed)
         cached = self._cache.get(cache_key)
         if cached is not None:
             if on_delta is not None:
@@ -676,7 +749,13 @@ class TranslatorEngine:
 
         if provider == "openai":
             res = self._translate_openai_single_stream(
-                clean, target, cfg, on_delta=on_delta, cancel_event=cancel_event
+                clean,
+                target,
+                cfg,
+                on_delta=on_delta,
+                cancel_event=cancel_event,
+                inplace=False,
+                detailed=detailed,
             )
             if res and not (cancel_event is not None and cancel_event.is_set()):
                 self._cache.put(cache_key, res)
@@ -749,6 +828,7 @@ class TranslatorEngine:
                 cfg,
                 on_item=_on_sub_item,
                 cancel_event=cancel_event,
+                inplace=inplace,
             )
             for sub_idx, tr in enumerate(sub_results):
                 orig_idx = missing_indices[sub_idx]

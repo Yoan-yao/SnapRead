@@ -63,6 +63,7 @@ class _ManualTranslateWorker(QThread):
                 target_override=self._target,
                 on_delta=lambda text: self.partial.emit(text) if not self._cancel_event.is_set() else None,
                 cancel_event=self._cancel_event,
+                detailed=True,
             )
             if not self._cancel_event.is_set():
                 self.done.emit(res, used)

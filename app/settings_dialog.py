@@ -28,6 +28,7 @@ from .config import AppConfig, DEFAULT_CONFIG, HOTKEY_LABELS
 from .hotkeys import HotkeyManager, HotkeyStatus, qt_event_to_hotkey_str
 from .paths import RECORDINGS_DIR, SCREENSHOTS_DIR
 from .screen_recorder import find_ffmpeg
+from .sfx import play_sfx
 from .theme import (
     THEMES,
     THEME_ORDER,
@@ -392,7 +393,7 @@ class SettingsDialog(QDialog):
         oa_form.addRow("", self._chk_no_think)
 
         self._chk_explain = QCheckBox(
-            "遇到人名、公司名、文件格式或专业术语时附带简短中文解释（不原样留英文）",
+            "划词/主窗翻译附带词性、专业术语与用法解释（原位截图保持精炼不撑框）",
             self._openai_frame,
         )
         self._chk_explain.setChecked(bool(self._cfg.translator.get("explain_terms", True)))
@@ -795,7 +796,8 @@ class SettingsDialog(QDialog):
         bub_lay.addWidget(bub_body)
 
         bub_bot = QHBoxLayout()
-        bub_bot.addWidget(QPushButton("🔊 读译文", self._preview_bubble))
+        bub_bot.addWidget(QPushButton("🔊 读原文", self._preview_bubble))
+        bub_bot.addWidget(QPushButton("读译文", self._preview_bubble))
         bub_bot.addWidget(QPushButton("复制译文", self._preview_bubble))
         bub_bot.addStretch(1)
         eng = QLabel("预览样式", self._preview_bubble)
@@ -808,6 +810,22 @@ class SettingsDialog(QDialog):
         stage_lay.addLayout(bub_wrap)
 
         lay.addWidget(self._preview_stage)
+
+        sfx_row = QHBoxLayout()
+        sfx_row.setSpacing(8)
+        self._chk_sfx = QCheckBox(
+            "开启操作反馈轻音效（截图复制/保存、原位翻译完成、录屏保存完成）",
+            page,
+        )
+        self._chk_sfx.setChecked(self._cfg.sound_effects_enabled)
+        sfx_row.addWidget(self._chk_sfx)
+        sfx_row.addStretch(1)
+
+        btn_test_sfx = QPushButton("🔊 试听", page)
+        btn_test_sfx.clicked.connect(lambda: play_sfx("copy", True))
+        sfx_row.addWidget(btn_test_sfx)
+        lay.addLayout(sfx_row)
+
         lay.addStretch(1)
         return page
 
@@ -1117,6 +1135,7 @@ class SettingsDialog(QDialog):
         }
         self._cfg.data["ui"] = {
             "theme": self._selected_theme_id,
+            "sound_effects": self._chk_sfx.isChecked(),
         }
         self._cfg.save()
 

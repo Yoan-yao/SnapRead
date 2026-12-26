@@ -68,6 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "ui": {
         "theme": "default",  # default | macos | christmas | minimal_white
+        "sound_effects": True,  # 操作反馈轻音效（截图复制/保存、原位翻译完成、录屏保存完成）
     },
 }
 
@@ -153,3 +154,7 @@ class AppConfig:
     @property
     def theme_id(self) -> str:
         return str(self.data.get("ui", {}).get("theme") or "default")
+
+    @property
+    def sound_effects_enabled(self) -> bool:
+        return bool(self.data.get("ui", {}).get("sound_effects", True))

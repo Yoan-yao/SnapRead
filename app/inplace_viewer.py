@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 from .config import AppConfig
 from .ocr_engine import OcrBlock, OcrEngine
 from .paths import SCREENSHOTS_DIR, ensure_dirs
+from .sfx import play_sfx
 from .theme import ThemeSpec, build_bar_decor_widget, build_floating_bar_qss, get_theme
 from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
@@ -582,6 +583,7 @@ class InPlaceViewer(QWidget):
         self._blocks: list[OcrBlock] = []
         self._trans_pm: QPixmap | None = None
         self._show_original = False
+        self._speaking_target: str | None = None
         self._drag_last: QPoint | None = None
 
         orig_pm = pil_to_qpixmap(image, dpr=dpr)
@@ -621,15 +623,15 @@ class InPlaceViewer(QWidget):
         bar = self._toolbar.bar
         bar_lay = self._toolbar.bar_lay
 
+        self._btn_speak_orig = QPushButton("🔊 读原文", bar)
+        self._btn_speak_orig.clicked.connect(self._speak_all_original)
+
+        self._btn_speak_trans = QPushButton("读译文", bar)
+        self._btn_speak_trans.clicked.connect(self._speak_all_translated)
+
         self._btn_toggle = QPushButton("看原图", bar)
         self._btn_toggle.setCheckable(True)
         self._btn_toggle.clicked.connect(self._toggle_view)
-
-        self._btn_speak_trans = QPushButton("🔊 读译文", bar)
-        self._btn_speak_trans.clicked.connect(self._speak_all_translated)
-
-        self._btn_speak_orig = QPushButton("读原文", bar)
-        self._btn_speak_orig.clicked.connect(self._speak_all_original)
 
         self._btn_copy_text = QPushButton("复制字", bar)
         self._btn_copy_text.clicked.connect(self._copy_all_text)
@@ -647,9 +649,9 @@ class InPlaceViewer(QWidget):
         self._btn_close.clicked.connect(self.close)
 
         for w in (
-            self._btn_toggle,
-            self._btn_speak_trans,
             self._btn_speak_orig,
+            self._btn_speak_trans,
+            self._btn_toggle,
             self._btn_copy_text,
             self._btn_copy_img,
             self._btn_save_img,
@@ -738,6 +740,7 @@ class InPlaceViewer(QWidget):
         self._trans_pm = trans_pm
         self._canvas.set_result(trans_pm, blocks, rects_px)
         self._btn_toggle.setToolTip(f"切换原图/译文（当前翻译源：{provider_name}）")
+        play_sfx("translate_done", self._cfg.sound_effects_enabled)
 
     def _on_worker_failed(self, err: str) -> None:
         self._canvas.set_error(err[:80])
@@ -748,7 +751,17 @@ class InPlaceViewer(QWidget):
         self._canvas.set_show_original(checked)
 
     def _on_tts_state(self, speaking: bool) -> None:
-        self._btn_speak_trans.setText("⏹ 停止" if speaking else "🔊 读译文")
+        if speaking:
+            if self._speaking_target == "trans":
+                self._btn_speak_trans.setText("⏹ 停止")
+                self._btn_speak_orig.setText("🔊 读原文")
+            else:
+                self._btn_speak_orig.setText("⏹ 停止")
+                self._btn_speak_trans.setText("读译文")
+        else:
+            self._speaking_target = None
+            self._btn_speak_orig.setText("🔊 读原文")
+            self._btn_speak_trans.setText("读译文")
 
     def _speak_all_translated(self) -> None:
         if self._tts.is_speaking:
@@ -756,6 +769,7 @@ class InPlaceViewer(QWidget):
             return
         text = "\n".join(b.translated for b in self._blocks if b.translated.strip())
         if text:
+            self._speaking_target = "trans"
             self._tts.speak(text, self._cfg.tts)
         else:
             self._canvas.show_toast("暂无译文可朗读")
@@ -766,6 +780,7 @@ class InPlaceViewer(QWidget):
             return
         text = "\n".join(b.text for b in self._blocks if b.text.strip())
         if text:
+            self._speaking_target = "orig"
             self._tts.speak(text, self._cfg.tts)
 
     def _on_block_clicked(self, idx: int) -> None:
@@ -796,6 +811,7 @@ class InPlaceViewer(QWidget):
     def _copy_translated_image(self) -> None:
         pm = self._trans_pm or pil_to_qpixmap(self._image, dpr=self._dpr)
         QGuiApplication.clipboard().setPixmap(pm)
+        play_sfx("copy", self._cfg.sound_effects_enabled)
         self._canvas.show_toast("已复制译文图片到剪贴板")
 
     def _save_translated_image(self) -> None:

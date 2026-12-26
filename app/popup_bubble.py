@@ -48,6 +48,7 @@ class _TranslateWorker(QThread):
                 self._cfg.translator,
                 on_delta=lambda text: self.partial.emit(text) if not self._cancel_event.is_set() else None,
                 cancel_event=self._cancel_event,
+                detailed=True,
             )
             if not self._cancel_event.is_set():
                 self.done.emit(translated, used)
@@ -80,6 +81,7 @@ class PopupBubble(QWidget):
         self._source_text = ""
         self._translated_text = ""
         self._pinned = False
+        self._speaking_target: str | None = None
         self._drag_offset: QPoint | None = None
         self._worker: _TranslateWorker | None = None
 
@@ -121,21 +123,21 @@ class PopupBubble(QWidget):
         # 译文展示区
         self._result_edit = QTextEdit(card)
         self._result_edit.setReadOnly(True)
-        self._result_edit.setMinimumSize(320, 78)
-        self._result_edit.setMaximumSize(440, 220)
+        self._result_edit.setMinimumSize(360, 115)
+        self._result_edit.setMaximumSize(460, 260)
         lay.addWidget(self._result_edit)
 
         # 底部工具按钮
         bottom = QHBoxLayout()
         bottom.setSpacing(5)
 
-        self._btn_speak_trans = QPushButton("🔊 读译文", card)
-        self._btn_speak_trans.clicked.connect(self._speak_translated)
-        bottom.addWidget(self._btn_speak_trans)
-
-        self._btn_speak_orig = QPushButton("读原文", card)
+        self._btn_speak_orig = QPushButton("🔊 读原文", card)
         self._btn_speak_orig.clicked.connect(self._speak_original)
         bottom.addWidget(self._btn_speak_orig)
+
+        self._btn_speak_trans = QPushButton("读译文", card)
+        self._btn_speak_trans.clicked.connect(self._speak_translated)
+        bottom.addWidget(self._btn_speak_trans)
 
         self._btn_copy = QPushButton("复制译文", card)
         self._btn_copy.clicked.connect(self._copy_translated)
@@ -148,7 +150,7 @@ class PopupBubble(QWidget):
 
         lay.addLayout(bottom)
         root.addWidget(card)
-        self.setFixedWidth(370)
+        self.setFixedWidth(410)
         self.apply_theme()
 
     def apply_theme(self) -> None:
@@ -231,13 +233,24 @@ class PopupBubble(QWidget):
         self._pinned = checked
 
     def _on_tts_state(self, speaking: bool) -> None:
-        self._btn_speak_trans.setText("⏹ 停止" if speaking else "🔊 读译文")
+        if speaking:
+            if self._speaking_target == "trans":
+                self._btn_speak_trans.setText("⏹ 停止")
+                self._btn_speak_orig.setText("🔊 读原文")
+            else:
+                self._btn_speak_orig.setText("⏹ 停止")
+                self._btn_speak_trans.setText("读译文")
+        else:
+            self._speaking_target = None
+            self._btn_speak_orig.setText("🔊 读原文")
+            self._btn_speak_trans.setText("读译文")
 
     def _speak_translated(self) -> None:
         if self._tts.is_speaking:
             self._tts.stop()
             return
         if self._translated_text:
+            self._speaking_target = "trans"
             self._tts.speak(self._translated_text, self._cfg.tts)
 
     def _speak_original(self) -> None:
@@ -245,6 +258,7 @@ class PopupBubble(QWidget):
             self._tts.stop()
             return
         if self._source_text:
+            self._speaking_target = "orig"
             self._tts.speak(self._source_text, self._cfg.tts)
 
     def _copy_translated(self) -> None:

@@ -28,6 +28,7 @@ from .screen_recorder import RecordDonePopup, RegionRecorderSession
 from .screenshot_overlay import ScreenshotOverlay
 from .selection import capture_selected_text
 from .settings_dialog import SettingsDialog
+from .sfx import play_sfx, prewarm_sfx
 from .translator import TranslatorEngine
 from .tts_engine import TtsEngine
 
@@ -132,7 +133,8 @@ class SnapReadApp(QObject):
         sync_autostart_command_if_enabled()
         if show_main_window:
             self.toggle_main_window()
-        # 启动 1.2 秒后在后台预热离线 OCR 模型，避免首次截图冷启动卡顿
+        # 启动后预热轻音效与离线 OCR 模型
+        QTimer.singleShot(400, prewarm_sfx)
         QTimer.singleShot(1200, self._ocr.prewarm)
 
     def _notify(self, title: str, msg: str, open_settings: bool = False) -> None:
@@ -304,6 +306,7 @@ class SnapReadApp(QObject):
         if file_path:
             p = Path(file_path)
             if p.exists():
+                play_sfx("record_done", self._cfg.sound_effects_enabled)
                 popup = RecordDonePopup(p, anchor, theme_id=self._cfg.theme_id)
                 popup.destroyed.connect(lambda _o=None, pop=popup: self._remove_record_popup(pop))
                 self._record_popups.append(popup)
@@ -336,6 +339,7 @@ class SnapReadApp(QObject):
 
     def _on_screenshot_copy(self, pixmap) -> None:
         QGuiApplication.clipboard().setPixmap(pixmap)
+        play_sfx("copy", self._cfg.sound_effects_enabled)
         if self._cfg.screenshot.get("also_save_on_copy", False):
             out = self._get_screenshots_dir() / f"SnapRead_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
             if pixmap.save(str(out)):
@@ -350,6 +354,7 @@ class SnapReadApp(QObject):
 
         if mode == "auto":
             if pixmap.save(str(default_path)):
+                play_sfx("copy", self._cfg.sound_effects_enabled)
                 self._notify("截图已保存", f"已保存至：{default_path}", open_settings=False)
             else:
                 self._notify("保存失败", "无法写入截图文件，请检查保存目录权限。", open_settings=False)
@@ -363,6 +368,7 @@ class SnapReadApp(QObject):
         )
         if chosen:
             if pixmap.save(chosen):
+                play_sfx("copy", self._cfg.sound_effects_enabled)
                 self._notify("截图已保存", f"已保存至：{chosen}", open_settings=False)
             else:
                 self._notify("保存失败", "无法写入截图文件，请检查保存目录权限。", open_settings=False)

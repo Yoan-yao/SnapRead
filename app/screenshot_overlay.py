@@ -64,6 +64,8 @@ class ScreenshotOverlay(QWidget):
             | Qt.WindowType.Tool,
         )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self._theme = get_theme(theme_id)
 
@@ -126,17 +128,21 @@ class ScreenshotOverlay(QWidget):
 
         self._btn_rect = QPushButton("□ 矩形", bar)
         self._btn_rect.setCheckable(True)
+        self._btn_rect.setToolTip("矩形标注（快捷键 1）")
         self._btn_rect.clicked.connect(lambda: self._select_tool("rect"))
 
         self._btn_arrow = QPushButton("↗ 箭头", bar)
         self._btn_arrow.setCheckable(True)
+        self._btn_arrow.setToolTip("箭头标注（快捷键 2）")
         self._btn_arrow.clicked.connect(lambda: self._select_tool("arrow"))
 
         self._btn_mosaic = QPushButton("▦ 马赛克", bar)
         self._btn_mosaic.setCheckable(True)
+        self._btn_mosaic.setToolTip("马赛克涂抹（快捷键 3）")
         self._btn_mosaic.clicked.connect(lambda: self._select_tool("mosaic"))
 
         self._btn_undo = QPushButton("↩ 撤销", bar)
+        self._btn_undo.setToolTip("撤销上一步标注（快捷键 Z / Ctrl+Z）")
         self._btn_undo.clicked.connect(self._undo_annotation)
 
         sep = QFrame(bar)
@@ -146,27 +152,30 @@ class ScreenshotOverlay(QWidget):
 
         self._btn_translate = QPushButton("译 原位翻译", bar)
         self._btn_translate.setObjectName("btnTranslate")
+        self._btn_translate.setToolTip("原位翻译选区文字（快捷键 T）")
         self._btn_translate.clicked.connect(self._do_inplace_translate)
 
         self._btn_speak = QPushButton("🔊 识字朗读", bar)
+        self._btn_speak.setToolTip("识别选区文字并朗读（快捷键 V）")
         self._btn_speak.clicked.connect(self._do_ocr_speak)
 
         self._btn_record = QPushButton("⏺ 录屏", bar)
         self._btn_record.setObjectName("btnRecord")
-        self._btn_record.setToolTip("只录制当前框选区域（支持 MP4 / GIF）")
+        self._btn_record.setToolTip("只录制当前框选区域，支持 MP4 / GIF（快捷键 R）")
         self._btn_record.clicked.connect(self._do_record)
 
         self._btn_save = QPushButton("💾 保存", bar)
-        self._btn_save.setToolTip("保存截图到本地文件（快捷键 Ctrl+S）")
+        self._btn_save.setToolTip("保存截图到本地文件（快捷键 S / Ctrl+S）")
         self._btn_save.clicked.connect(self._do_save)
 
         self._btn_copy = QPushButton("✓ 复制", bar)
         self._btn_copy.setObjectName("btnCopy")
-        self._btn_copy.setToolTip("复制截图到剪贴板（快捷键 Enter 或双击选区）")
+        self._btn_copy.setToolTip("复制截图到剪贴板（快捷键 C / Enter 或双击选区）")
         self._btn_copy.clicked.connect(self._do_copy)
 
         self._btn_cancel = QPushButton("✕", bar)
         self._btn_cancel.setFixedWidth(28)
+        self._btn_cancel.setToolTip("取消截图（快捷键 Esc 或右键）")
         self._btn_cancel.clicked.connect(self._do_cancel)
 
         for w in (
@@ -182,6 +191,8 @@ class ScreenshotOverlay(QWidget):
             self._btn_copy,
             self._btn_cancel,
         ):
+            if isinstance(w, QPushButton):
+                w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             lay.addWidget(w)
 
         bar.adjustSize()
@@ -540,10 +551,17 @@ class ScreenshotOverlay(QWidget):
         self._mode = "idle"
         if self._sel.width() >= 8 and self._sel.height() >= 8:
             self._position_toolbar()
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
         else:
             self._sel = QRect()
             self._toolbar.hide()
         self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if (
@@ -554,26 +572,58 @@ class ScreenshotOverlay(QWidget):
             self._do_copy()
 
     def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Escape:
+        key = event.key()
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+
+        if key == Qt.Key.Key_Escape:
             self._do_cancel()
             return
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if not self._sel.isNull():
-                self._do_copy()
+
+        has_sel = (
+            self._mode == "idle"
+            and self._sel.width() >= 8
+            and self._sel.height() >= 8
+        )
+        if not has_sel:
+            super().keyPressEvent(event)
             return
-        if (
-            event.key() == Qt.Key.Key_Z
-            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-        ):
+
+        is_ctrl = mods == Qt.KeyboardModifier.ControlModifier
+        is_plain = mods == Qt.KeyboardModifier.NoModifier
+
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and is_plain:
+            self._do_copy()
+            return
+        if key == Qt.Key.Key_C and (is_plain or is_ctrl):
+            self._do_copy()
+            return
+        if key == Qt.Key.Key_S and (is_plain or is_ctrl):
+            self._do_save()
+            return
+        if key == Qt.Key.Key_Z and (is_plain or is_ctrl):
             self._undo_annotation()
             return
-        if (
-            event.key() == Qt.Key.Key_S
-            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-        ):
-            if not self._sel.isNull():
-                self._do_save()
-            return
+
+        if is_plain:
+            if key == Qt.Key.Key_T:
+                self._do_inplace_translate()
+                return
+            if key == Qt.Key.Key_V:
+                self._do_ocr_speak()
+                return
+            if key == Qt.Key.Key_R:
+                self._do_record()
+                return
+            if key == Qt.Key.Key_1:
+                self._select_tool("rect")
+                return
+            if key == Qt.Key.Key_2:
+                self._select_tool("arrow")
+                return
+            if key == Qt.Key.Key_3:
+                self._select_tool("mosaic")
+                return
+
         super().keyPressEvent(event)
 
     def paintEvent(self, event) -> None:
@@ -639,3 +689,28 @@ class ScreenshotOverlay(QWidget):
         painter.drawRoundedRect(QRectF(bx, by, bw, bh), 5.0, 5.0)
         painter.setPen(QColor(self._theme.pill_text))
         painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, badge)
+
+        # 6. 框选完成后的顶部单键快捷键提示条（若不与选区或悬浮条重叠则显示）
+        if self._mode == "idle" and self._sel.width() >= 8 and self._sel.height() >= 8:
+            hint = "T 翻译  ·  V 朗读  ·  R 录屏  ·  S 保存  ·  C 复制  ·  1/2/3 标注  ·  Z 撤销"
+            hint_font = QFont("Microsoft YaHei UI", 9)
+            painter.setFont(hint_font)
+            hw = painter.fontMetrics().horizontalAdvance(hint) + 26
+            hh = 28
+            hx = int((self.width() - hw) / 2)
+            hy = 14
+            pill_rect = QRect(hx, hy, hw, hh)
+            badge_rect = QRect(bx, by, bw, bh)
+            overlaps_sel = pill_rect.intersects(self._sel.adjusted(-8, -8, 8, 8))
+            overlaps_badge = pill_rect.intersects(badge_rect.adjusted(-4, -4, 4, 4))
+            overlaps_bar = self._toolbar.isVisible() and pill_rect.intersects(
+                self._toolbar.geometry().adjusted(-8, -8, 8, 8)
+            )
+            if not (overlaps_sel or overlaps_badge or overlaps_bar):
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(pr, pg, pb, pa))
+                painter.drawRoundedRect(
+                    QRectF(pill_rect), float(self._theme.bar_radius), float(self._theme.bar_radius)
+                )
+                painter.setPen(QColor(self._theme.pill_text))
+                painter.drawText(QRectF(pill_rect), Qt.AlignmentFlag.AlignCenter, hint)
