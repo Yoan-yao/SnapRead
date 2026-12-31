@@ -17,9 +17,11 @@ from PySide6.QtWidgets import (
 )
 
 from .config import AppConfig
+from .phonetic_bar import PhoneticBar
+from .phonetics import PhoneticInfo, strip_pos_for_tts
 from .theme import build_main_window_qss, get_theme
 from .translator import TranslatorEngine
-from .tts_engine import TtsEngine
+from .tts_engine import TtsEngine, tts_cfg_for_accent
 
 TARGET_OPTIONS = [
     ("auto", "自动（中译英 / 外译中）"),
@@ -35,7 +37,8 @@ _DETACHED_WORKERS: set[QThread] = set()
 
 class _ManualTranslateWorker(QThread):
     partial = Signal(str)
-    done = Signal(str, str)
+    phonetic = Signal(object)  # PhoneticInfo
+    done = Signal(str, str, object)  # translated, engine_name, PhoneticInfo | None
     failed = Signal(str)
 
     def __init__(
@@ -57,16 +60,16 @@ class _ManualTranslateWorker(QThread):
 
     def run(self) -> None:
         try:
-            res, used = self._translator.translate_stream(
+            res, used, ph_info = self._translator.translate_detailed_stream(
                 self._text,
                 self._cfg.translator,
                 target_override=self._target,
                 on_delta=lambda text: self.partial.emit(text) if not self._cancel_event.is_set() else None,
+                on_phonetic=lambda info: self.phonetic.emit(info) if not self._cancel_event.is_set() else None,
                 cancel_event=self._cancel_event,
-                detailed=True,
             )
             if not self._cancel_event.is_set():
-                self.done.emit(res, used)
+                self.done.emit(res, used, ph_info)
         except Exception as exc:
             if not self._cancel_event.is_set():
                 self.failed.emit(str(exc))
@@ -87,9 +90,10 @@ class MainWindow(QWidget):
         self._tts = tts_engine
         self._cfg = cfg
         self._worker: _ManualTranslateWorker | None = None
+        self._speaking_target: str | None = None
 
         self.setWindowTitle("SnapRead - 翻译与朗读")
-        self.resize(520, 440)
+        self.resize(520, 460)
         self._build_ui()
         self.apply_theme()
         self._tts.state_changed.connect(self._on_tts_state)
@@ -146,6 +150,11 @@ class MainWindow(QWidget):
         mid.addWidget(self._status_lbl)
         lay.addLayout(mid)
 
+        # 独立音标条（位于操作行与译文框之间，有音标时自动展开）
+        self._phonetic_bar = PhoneticBar(self, compact=False, show_source_tag=True)
+        self._phonetic_bar.speak_requested.connect(self._speak_phonetic)
+        lay.addWidget(self._phonetic_bar)
+
         # 译文输出框
         self._dst_edit = QTextEdit(self)
         self._dst_edit.setReadOnly(True)
@@ -170,6 +179,7 @@ class MainWindow(QWidget):
 
     def apply_theme(self) -> None:
         self.setStyleSheet(build_main_window_qss(get_theme(self._cfg.theme_id)))
+        self._phonetic_bar.apply_theme(self._cfg.theme_id)
 
     def _trigger_screenshot(self) -> None:
         self.hide()
@@ -184,10 +194,12 @@ class MainWindow(QWidget):
         target = self._lang_combo.currentData()
 
         self._detach_current_worker()
+        self._phonetic_bar.clear_phonetic()
         self._dst_edit.clear()
 
         self._worker = _ManualTranslateWorker(text, target, self._translator, self._cfg)
         self._worker.partial.connect(self._on_partial)
+        self._worker.phonetic.connect(self._on_phonetic)
         self._worker.done.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
@@ -197,7 +209,7 @@ class MainWindow(QWidget):
         self._worker = None
         if w is not None and w.isRunning():
             w.cancel()
-            for sig in (w.partial, w.done, w.failed):
+            for sig in (w.partial, w.phonetic, w.done, w.failed):
                 try:
                     sig.disconnect()
                 except Exception:
@@ -205,38 +217,85 @@ class MainWindow(QWidget):
             _DETACHED_WORKERS.add(w)
             w.finished.connect(lambda worker=w: _DETACHED_WORKERS.discard(worker))
 
+    def _on_phonetic(self, info: PhoneticInfo | None) -> None:
+        self._phonetic_bar.set_phonetic(info)
+
     def _on_partial(self, text: str) -> None:
         self._dst_edit.setPlainText(text)
         self._status_lbl.setText("正在生成...")
 
-    def _on_done(self, translated: str, used: str) -> None:
+    def _on_done(self, translated: str, used: str, ph_info: PhoneticInfo | None) -> None:
         self._dst_edit.setPlainText(translated)
+        if ph_info is not None and ph_info.has_content:
+            self._phonetic_bar.set_phonetic(ph_info)
         self._status_lbl.setText(f"完成（{used}）")
         self._btn_translate.setEnabled(True)
 
     def _on_failed(self, err: str) -> None:
+        self._phonetic_bar.clear_phonetic()
         self._dst_edit.setPlainText(f"翻译失败：{err}")
         self._status_lbl.setText("失败")
         self._btn_translate.setEnabled(True)
 
     def _on_tts_state(self, speaking: bool) -> None:
-        self._btn_speak_dst.setText("⏹ 停止朗读" if speaking else "🔊 读译文")
+        if speaking:
+            if self._speaking_target == "src":
+                self._btn_speak_src.setText("⏹ 停止朗读")
+                self._btn_speak_dst.setText("🔊 读译文")
+                self._phonetic_bar.set_active_accent(None)
+            elif self._speaking_target == "dst":
+                self._btn_speak_dst.setText("⏹ 停止朗读")
+                self._btn_speak_src.setText("🔊 读原文")
+                self._phonetic_bar.set_active_accent(None)
+            elif self._speaking_target and self._speaking_target.startswith("phonetic:"):
+                parts = self._speaking_target.split(":", 2)
+                accent = parts[1] if len(parts) >= 2 else "auto"
+                self._btn_speak_src.setText("🔊 读原文")
+                self._btn_speak_dst.setText("🔊 读译文")
+                self._phonetic_bar.set_active_accent(accent)
+            else:
+                self._btn_speak_src.setText("🔊 读原文")
+                self._btn_speak_dst.setText("🔊 读译文")
+                self._phonetic_bar.set_active_accent(None)
+        else:
+            self._speaking_target = None
+            self._btn_speak_src.setText("🔊 读原文")
+            self._btn_speak_dst.setText("🔊 读译文")
+            self._phonetic_bar.set_active_accent(None)
+
+    def _speak_phonetic(self, text: str, accent: str) -> None:
+        key = f"phonetic:{accent}:{text}"
+        if self._tts.is_speaking and self._speaking_target == key:
+            self._tts.stop()
+            return
+        if text:
+            if self._tts.is_speaking:
+                self._tts.stop()
+            self._speaking_target = key
+            self._phonetic_bar.set_active_accent(accent)
+            self._tts.speak(text, tts_cfg_for_accent(self._cfg.tts, accent))
 
     def _speak_src(self) -> None:
-        if self._tts.is_speaking:
+        if self._tts.is_speaking and self._speaking_target == "src":
             self._tts.stop()
             return
         text = self._src_edit.toPlainText().strip()
         if text:
+            if self._tts.is_speaking:
+                self._tts.stop()
+            self._speaking_target = "src"
             self._tts.speak(text, self._cfg.tts)
 
     def _speak_dst(self) -> None:
-        if self._tts.is_speaking:
+        if self._tts.is_speaking and self._speaking_target == "dst":
             self._tts.stop()
             return
         text = self._dst_edit.toPlainText().strip()
         if text:
-            self._tts.speak(text, self._cfg.tts)
+            if self._tts.is_speaking:
+                self._tts.stop()
+            self._speaking_target = "dst"
+            self._tts.speak(strip_pos_for_tts(text), self._cfg.tts)
 
     def _copy_dst(self) -> None:
         text = self._dst_edit.toPlainText().strip()
@@ -246,7 +305,10 @@ class MainWindow(QWidget):
             QTimer.singleShot(1200, lambda: self._btn_copy.setText("📋 复制译文"))
 
     def _clear_all(self) -> None:
+        self._detach_current_worker()
+        self._btn_translate.setEnabled(True)
         self._src_edit.clear()
+        self._phonetic_bar.clear_phonetic()
         self._dst_edit.clear()
         self._status_lbl.setText("")
 

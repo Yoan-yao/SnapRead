@@ -353,6 +353,13 @@ class SettingsDialog(QDialog):
                 self._target_combo.setCurrentIndex(idx)
         form.addRow("目标语言：", self._target_combo)
 
+        self._chk_phonetics = QCheckBox(
+            "小窗与划词翻译显示音标（支持点击朗读美/英音）",
+            page,
+        )
+        self._chk_phonetics.setChecked(bool(self._cfg.translator.get("show_phonetics", True)))
+        form.addRow("音标辅助：", self._chk_phonetics)
+
         self._openai_frame = QFrame(page)
         oa_form = QFormLayout(self._openai_frame)
         oa_form.setContentsMargins(0, 6, 0, 0)
@@ -1059,6 +1066,7 @@ class SettingsDialog(QDialog):
             "openai_base_url": self._oa_url.text().strip(),
             "openai_api_key": self._oa_key.text().strip(),
             "openai_model": self._oa_model.text().strip(),
+            "show_phonetics": self._chk_phonetics.isChecked(),
             "explain_terms": self._chk_explain.isChecked(),
             "disable_thinking": self._chk_no_think.isChecked(),
         }

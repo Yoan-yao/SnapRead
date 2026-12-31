@@ -431,7 +431,8 @@ def build_popup_bubble_qss(theme: ThemeSpec) -> str:
             color: {theme.bubble_orig_text};
             background: transparent;
             font-family: "Microsoft YaHei UI";
-            font-size: 12px;
+            font-size: 13px;
+            font-weight: 500;
             padding: 2px 4px;
         }}
         QTextEdit {{
@@ -439,9 +440,9 @@ def build_popup_bubble_qss(theme: ThemeSpec) -> str:
             color: {theme.bubble_edit_text};
             border: 1px solid {theme.bubble_edit_border};
             border-radius: {max(6, theme.bubble_radius - 4)}px;
-            padding: 6px;
+            padding: 6px 8px;
             font-family: "Microsoft YaHei UI";
-            font-size: 13px;
+            font-size: 15px;
         }}
         QPushButton {{
             background-color: {theme.bubble_btn_bg};
@@ -466,6 +467,78 @@ def build_popup_bubble_qss(theme: ThemeSpec) -> str:
     """
 
 
+def build_phonetic_bar_qss(theme: ThemeSpec, *, surface: str = "bubble") -> str:
+    """生成独立音标条 QSS（适配划词气泡与翻译小窗，专为 IPA 音标字形优化字体与间距）。"""
+    if surface == "window":
+        bg = theme.win_surface
+        border = theme.win_border
+        radius = max(6, theme.win_radius - 1)
+        text_color = theme.win_text
+        muted_color = theme.win_muted
+        btn_bg = theme.win_btn_bg
+        btn_hover = theme.win_btn_hover
+        btn_text = theme.win_text
+        accent = theme.win_primary_bg
+        accent_text = theme.win_primary_text
+        ipa_size = "16px"
+    else:
+        bg = theme.bubble_edit_bg
+        border = theme.bubble_edit_border
+        radius = max(6, theme.bubble_radius - 4)
+        text_color = theme.bubble_edit_text
+        muted_color = theme.bubble_orig_text
+        btn_bg = theme.bubble_btn_bg
+        btn_hover = theme.bubble_btn_hover
+        btn_text = theme.bubble_btn_text
+        accent = theme.bubble_accent_bg
+        accent_text = theme.bubble_accent_text
+        ipa_size = "15px"
+
+    return f"""
+        QFrame#phoneticBar {{
+            background-color: {bg};
+            border: 1px solid {border};
+            border-radius: {radius}px;
+        }}
+        QLabel#phoneticTag {{
+            background-color: {btn_bg};
+            color: {muted_color};
+            border-radius: 4px;
+            padding: 2px 6px;
+            font-family: "Microsoft YaHei UI";
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        QPushButton#phoneticSpeakBtn {{
+            background-color: {btn_bg};
+            color: {btn_text};
+            border: none;
+            border-radius: 5px;
+            padding: 3px 8px;
+            font-family: "Microsoft YaHei UI";
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        QPushButton#phoneticSpeakBtn:hover, QPushButton#phoneticSpeakBtn:checked {{
+            background-color: {accent};
+            color: {accent_text};
+        }}
+        QLabel#phoneticIpa {{
+            color: {text_color};
+            background: transparent;
+            font-family: "Segoe UI", "Arial", "Lucida Sans Unicode", "Microsoft YaHei UI";
+            font-size: {ipa_size};
+            letter-spacing: 0.4px;
+            padding: 0 2px;
+        }}
+        QLabel#phoneticSep {{
+            color: {muted_color};
+            background: transparent;
+            font-size: 11px;
+        }}
+    """
+
+
 def build_main_window_qss(theme: ThemeSpec) -> str:
     """生成翻译小窗 QSS。"""
     return f"""
@@ -481,7 +554,7 @@ def build_main_window_qss(theme: ThemeSpec) -> str:
             border: 1px solid {theme.win_input_border};
             border-radius: {theme.win_radius}px;
             padding: 8px;
-            font-size: 14px;
+            font-size: 15px;
         }}
         QTextEdit:focus {{ border: 1.5px solid {theme.win_input_focus}; }}
         QPushButton {{

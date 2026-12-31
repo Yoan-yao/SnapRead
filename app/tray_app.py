@@ -22,6 +22,7 @@ from .hotkeys import HotkeyManager
 from .inplace_viewer import InPlaceViewer
 from .main_window import MainWindow
 from .ocr_engine import OcrEngine
+from .ocr_text_popup import OcrTextPopup
 from .paths import APP_ROOT, RECORDINGS_DIR, SCREENSHOTS_DIR, ensure_dirs
 from .popup_bubble import PopupBubble
 from .screen_recorder import RecordDonePopup, RegionRecorderSession
@@ -112,6 +113,9 @@ class SnapReadApp(QObject):
         self._settings_dlg: SettingsDialog | None = None
 
         self._bubble = PopupBubble(self._translator, self._tts, self._cfg)
+        self._ocr_popup = OcrTextPopup(self._ocr, self._tts, self._cfg)
+        self._ocr_popup.translate_requested.connect(self._bubble.show_for_text)
+        self._ocr_popup.background_copied.connect(self._on_ocr_background_copied)
         self._main_win = MainWindow(self._translator, self._tts, self._cfg)
         self._main_win.open_settings_requested.connect(self.open_settings)
         self._main_win.start_screenshot_requested.connect(self.start_screenshot)
@@ -275,6 +279,7 @@ class SnapReadApp(QObject):
         overlay.action_copy.connect(self._on_screenshot_copy)
         overlay.action_save.connect(self._on_screenshot_save)
         overlay.action_inplace_translate.connect(self._on_screenshot_inplace)
+        overlay.action_ocr_extract.connect(self._on_screenshot_ocr_extract)
         overlay.action_ocr_speak.connect(self._on_screenshot_ocr_speak)
         overlay.action_record.connect(self._on_screenshot_record)
         overlay.cancelled.connect(self._on_overlay_closed)
@@ -393,6 +398,15 @@ class SnapReadApp(QObject):
         if viewer in self._inplace_viewers:
             self._inplace_viewers.remove(viewer)
 
+    def _on_screenshot_ocr_extract(self, pil_img: Image.Image, global_rect: QRect) -> None:
+        self._ocr_popup.show_for_image(pil_img, global_rect)
+
+    def _on_ocr_background_copied(self, text: str) -> None:
+        preview = text.replace("\n", " ").strip()
+        if len(preview) > 50:
+            preview = preview[:50] + "…"
+        self._notify("文字已提取并复制", preview or "已复制到剪贴板，可直接 Ctrl+V 粘贴。", open_settings=False)
+
     def _on_screenshot_ocr_speak(self, pil_img: Image.Image) -> None:
         if self._ocr_speak_worker is not None and self._ocr_speak_worker.isRunning():
             self._ocr_speak_worker.quit()
@@ -472,6 +486,7 @@ class SnapReadApp(QObject):
         self._apply_hotkeys_and_refresh_menu(notify_conflicts=False)
         self._main_win.apply_theme()
         self._bubble.apply_theme()
+        self._ocr_popup.apply_theme()
         for viewer in list(self._inplace_viewers):
             try:
                 viewer.apply_theme()
@@ -489,6 +504,7 @@ class SnapReadApp(QObject):
                 pass
             self._recorder = None
         self._hotkeys.cleanup()
+        self._ocr_popup.cleanup()
         self._translator.close()
         self._tts.cleanup()
         self._tray.hide()

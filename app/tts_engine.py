@@ -34,6 +34,20 @@ def _choose_voice(text: str, tts_cfg: dict[str, Any]) -> str:
     return tts_cfg.get("voice_en") or "en-US-AriaNeural"
 
 
+def tts_cfg_for_accent(tts_cfg: dict[str, Any], accent: str) -> dict[str, Any]:
+    """根据点选的美式/英式音标返回对应英文音色的 TTS 配置副本。"""
+    cfg = dict(tts_cfg)
+    cur_en = str(cfg.get("voice_en") or "en-US-AriaNeural")
+    acc = (accent or "auto").lower()
+    if acc == "us":
+        if not cur_en.lower().startswith("en-us-"):
+            cfg["voice_en"] = "en-US-AriaNeural"
+    elif acc == "uk":
+        if not cur_en.lower().startswith("en-gb-"):
+            cfg["voice_en"] = "en-GB-SoniaNeural"
+    return cfg
+
+
 def _rate_to_sapi(rate_str: str) -> int:
     """将 Edge TTS 语速字符串（如 +20%、-10%）近似映射到 Windows SAPI (-10..10)。"""
     try:

@@ -35,6 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "openai_base_url": "https://open.bigmodel.cn/api/paas/v4",
         "openai_api_key": "",
         "openai_model": "glm-4.7-flash",
+        "show_phonetics": True,  # 小窗与划词翻译时显示音标（支持点击听美/英音）
         "explain_terms": True,  # 遇到人名、公司名、文件格式、专业术语时附带简短中文解释
         "disable_thinking": True,  # 关闭深度思考模式（如 GLM-4.7-Flash / Qwen3），显著提速
     },

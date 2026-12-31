@@ -1,4 +1,4 @@
-"""微信风格全屏截图与标注遮罩：支持框选、矩形、箭头、马赛克、撤销、复制、原位翻译、直接朗读。"""
+"""微信风格全屏截图与标注遮罩：支持框选、矩形、箭头、马赛克、撤销、复制、原位翻译、提取文字、直接朗读。"""
 
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ class ScreenshotOverlay(QWidget):
     action_copy = Signal(QPixmap)
     action_save = Signal(QPixmap)
     action_inplace_translate = Signal(object, QRect, float)  # PIL.Image, global QRect, dpr
+    action_ocr_extract = Signal(object, QRect)  # PIL.Image, global QRect
     action_ocr_speak = Signal(object)  # PIL.Image
     action_record = Signal(QRect, dict)  # global QRect, physical mss rect
     cancelled = Signal()
@@ -155,6 +156,10 @@ class ScreenshotOverlay(QWidget):
         self._btn_translate.setToolTip("原位翻译选区文字（快捷键 T）")
         self._btn_translate.clicked.connect(self._do_inplace_translate)
 
+        self._btn_extract = QPushButton("文 提取文字", bar)
+        self._btn_extract.setToolTip("直接提取选区文字并复制到剪贴板（快捷键 E）")
+        self._btn_extract.clicked.connect(self._do_ocr_extract)
+
         self._btn_speak = QPushButton("🔊 识字朗读", bar)
         self._btn_speak.setToolTip("识别选区文字并朗读（快捷键 V）")
         self._btn_speak.clicked.connect(self._do_ocr_speak)
@@ -185,6 +190,7 @@ class ScreenshotOverlay(QWidget):
             self._btn_undo,
             sep,
             self._btn_translate,
+            self._btn_extract,
             self._btn_speak,
             self._btn_record,
             self._btn_save,
@@ -385,6 +391,16 @@ class ScreenshotOverlay(QWidget):
         global_rect = QRect(self._screen_geom.topLeft() + self._sel.topLeft(), self._sel.size())
         self.hide()
         self.action_inplace_translate.emit(pil_img, global_rect, self._dpr)
+        self.close()
+
+    def _do_ocr_extract(self) -> None:
+        if self._sel.width() < 8 or self._sel.height() < 8:
+            return
+        pm = self._render_cropped_pixmap(include_annotations=False)
+        pil_img = qpixmap_to_pil(pm)
+        global_rect = QRect(self._screen_geom.topLeft() + self._sel.topLeft(), self._sel.size())
+        self.hide()
+        self.action_ocr_extract.emit(pil_img, global_rect)
         self.close()
 
     def _do_ocr_speak(self) -> None:
@@ -608,6 +624,9 @@ class ScreenshotOverlay(QWidget):
             if key == Qt.Key.Key_T:
                 self._do_inplace_translate()
                 return
+            if key == Qt.Key.Key_E:
+                self._do_ocr_extract()
+                return
             if key == Qt.Key.Key_V:
                 self._do_ocr_speak()
                 return
@@ -692,7 +711,7 @@ class ScreenshotOverlay(QWidget):
 
         # 6. 框选完成后的顶部单键快捷键提示条（若不与选区或悬浮条重叠则显示）
         if self._mode == "idle" and self._sel.width() >= 8 and self._sel.height() >= 8:
-            hint = "T 翻译  ·  V 朗读  ·  R 录屏  ·  S 保存  ·  C 复制  ·  1/2/3 标注  ·  Z 撤销"
+            hint = "T 翻译  ·  E 提取文字  ·  V 朗读  ·  R 录屏  ·  S 保存  ·  C 复制  ·  1/2/3 标注  ·  Z 撤销"
             hint_font = QFont("Microsoft YaHei UI", 9)
             painter.setFont(hint_font)
             hw = painter.fontMetrics().horizontalAdvance(hint) + 26
